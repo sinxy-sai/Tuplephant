@@ -11,21 +11,47 @@ sudo apt-get install build-essential
 git clone https://github.com/sinxy-sai/mini-database.git
 cd mini-database
 make db
-./db mydb.db
+./db --sql bank.db
 ```
 
-输入以下命令后，再次打开同一文件可以读到写入的行。
+用分号结束一条 SQL，可以分多行输入。以下示例在一个新文件中执行一次。
 
-```text
-insert 1 alice alice@example.com
-select
-.btree
-.exit
+```sql
+CREATE TABLE accounts (
+    id INT PRIMARY KEY,
+    name VARCHAR(32) UNIQUE NOT NULL,
+    balance BIGINT NOT NULL
+);
+INSERT INTO accounts VALUES (1, 'Alice', 1000), (2, 'Bob', 500);
+
+BEGIN;
+UPDATE accounts SET balance = balance - 100 WHERE id = 1;
+UPDATE accounts SET balance = balance + 100 WHERE id = 2;
+COMMIT;
+
+SELECT name, balance FROM accounts WHERE balance >= 600;
 ```
 
-## 存储
+结果中 Alice 的余额为 900，Bob 为 600。用 `.exit` 退出后重新打开同一文件，运行 `SHOW TABLES;` 和 `SELECT * FROM accounts;` 可检查持久化结果。脚本可以用 `./db --sql bank.db < script.sql` 执行。任一语句出错时客户端会打印错误、继续读取并以非零状态退出。
 
-当前文件包含一棵按无符号整数 ID 排序的 B+ 树，每页 4 KiB。叶页保存固定的 ID、用户名和邮箱，游标沿叶页链顺序扫描。页缓存随访问增长。一个文件同时只允许一个进程打开，正常退出时写回，异常中止可能丢失数据。请使用测试数据。
+## 功能和边界
+
+- 表支持 `CREATE TABLE`、`DROP TABLE` 和 `SHOW TABLES`。类型包括 64 位有符号整数（`INT`、`INTEGER`、`BIGINT`）、`BOOLEAN`、`TEXT` 和以字节计长的 `VARCHAR(n)`。
+- 支持单列和复合主键、单列 `UNIQUE`、`NOT NULL` 和指向已有表唯一列的 `REFERENCES`。修改完成后立即检查外键，拒绝破坏引用的更新和删除。
+- 支持批量 `INSERT`、`UPDATE`、`DELETE`、投影、`WHERE`、`LIMIT`、算术和布尔表达式、`IS [NOT] NULL`。标识符按 ASCII 小写匹配，字符串内的单引号写成两个单引号。
+- 默认每条语句自动提交。显式事务内出错后须回滚，失败事务的 `COMMIT` 会回滚。客户端断开丢弃未提交修改。并发会话读各自的快照，同一版本上只有第一个写事务能提交，冲突后需重试整笔事务。
+- [存储格式与恢复](docs/storage.md) 采用 4 KiB 堆页和只追加的事务日志。目前面向小型实验数据，每个库最多 96 张表，每张表最多 24 列，一行必须能放进一页。SQL 语法和文件格式均为 miniDB 自定义。请勿用于生产数据。
+
+## 旧文件迁移
+
+`./db old.db` 可以继续使用已有的单表 B+ 树文件和原命令。新建 SQL 数据库推荐显式使用 `--sql`。需要迁移时，请选择新的目标文件，先备份原文件，再运行以下命令。
+
+```sh
+./db --export-legacy old.db > users.sql &&
+./db --sql migrated.db < users.sql
+```
+
+导出只读，表名为 `users`。如果旧库含重复 ID，主键检查会使本次导入整体回滚，原记录可在导出文件中核对。
 
 ## 开发和测试
 
