@@ -1094,6 +1094,7 @@ int legacy_main(const char *filename, char *first_line)
     Table *table = db_open(filename);
     InputBuffer *input_buffer = new_input_buffer();
     input_buffer->buffer = first_line;
+    input_buffer->buffer_length = first_line ? strlen(first_line) + 1 : 0;
     while (true)
     {
         bool ok = true;

@@ -60,6 +60,25 @@ GROUP BY u.name ORDER BY favorites DESC, u.name;
 - 单列唯一键和主键在写入时自动建立索引。其他列可用 `CREATE INDEX stars_by_user ON stars(user_id);` 建立单列索引，用 `DROP INDEX stars_by_user;` 删除。
 - `EXPLAIN SELECT * FROM stars WHERE user_id = 1;` 显示执行计划。优化器按规则为简单等值或范围谓词选择索引，连接按书写顺序执行。排序、分组和查询结果在内存完成，每条语句的临时分配区上限为 128 MiB。
 
+## 使用 PostgreSQL 客户端本地连接
+
+服务端支持 PostgreSQL v3 的 Simple Query 消息及文本结果。先在一个终端启动服务，数据库文件路径由服务端指定。
+
+```sh
+mkdir -m 700 "$HOME/.minidb-run"
+./db --serve bank.db "$HOME/.minidb-run"
+```
+
+在另一个终端使用支持简单查询的客户端。例如安装 PostgreSQL 客户端后执行以下命令。
+
+```sh
+psql -X -h "$HOME/.minidb-run" -p 5432 -d mini -c 'SELECT * FROM accounts;'
+```
+
+这个端口号只用于命名 Unix 套接字，不会打开 TCP 端口。每个连接使用独立进程，退出客户端后用 Ctrl+C 停止监听。每条消息最多 1 MiB。同一条查询消息中多条语句默认进入一个隐式事务，出错时中止该批次。并发写冲突返回 SQLSTATE `40001`。
+
+访问权限依赖私有目录，客户端声明的用户名和数据库名不参与鉴权或选库。当前只适合本机同一操作系统用户测试。尚未实现 PostgreSQL 系统目录、扩展查询协议、预处理语句、TLS 或密码认证。客户端依赖系统目录的元命令可能无法使用。
+
 ## 旧文件迁移
 
 `./db old.db` 可以继续使用已有的单表 B+ 树文件和原命令。新建 SQL 数据库推荐显式使用 `--sql`。需要迁移时，请选择新的目标文件，先备份原文件，再运行以下命令。

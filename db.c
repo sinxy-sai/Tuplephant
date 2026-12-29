@@ -122,11 +122,15 @@ static bool legacy_command(const char *line) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--serve"))
+        return serve(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "--export-legacy"))
         return export_legacy(argv[2]);
     bool force = argc == 3 && !strcmp(argv[1], "--sql");
     if (argc != 2 && !force) {
-        fprintf(stderr, "Usage: %s [--sql | --export-legacy] DATABASE\n", argv[0]);
+        fprintf(stderr,
+                "Usage: %s [--sql | --export-legacy] DATABASE | --serve DATABASE DIRECTORY\n",
+                argv[0]);
         return 1;
     }
     const char *path = argv[argc - 1];
