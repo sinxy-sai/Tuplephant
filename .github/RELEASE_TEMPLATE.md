@@ -21,7 +21,3 @@ This release was created automatically from the tagged source after the required
 ## Commit range
 
 `{{PREVIOUS_TAG}}..{{VERSION}}`
-
-## Credits
-
-This project is based on the [`cstack/db_tutorial`](https://github.com/cstack/db_tutorial) tutorial. Thanks to the original author for the clear explanations and implementation guidance.

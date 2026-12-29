@@ -103,14 +103,16 @@ psql -X -h "$HOME/.minidb-run" -p 5432 -d mini -c 'SELECT * FROM accounts;'
 ## 开发和测试
 
 ```sh
-sudo apt-get install ruby-full ruby-dev ruby-bundler
+sudo apt-get install ruby-full ruby-dev ruby-bundler python3
 bundle config set --local path vendor/bundle
 bundle install
-make test
+make test        # RSpec 存储、SQL、事务、备份和本地协议测试
+make check       # 增加 400 条与 SQLite 的结果对照
+make sanitize    # 用 ASan 和 UBSan 重新编译并运行全部检查
 ```
 
 `make run` 使用当前目录下的 `mydb.db`，`make clean` 只清理编译产物。
-测试在独立的临时目录中运行。
+测试在独立的临时目录中运行。服务端测试需要允许本地 Unix 套接字。对照测试使用 Python 标准库的 sqlite3，数据库程序本身只依赖 C 和 Linux 系统接口。
 
 ## 发布 Release
 
