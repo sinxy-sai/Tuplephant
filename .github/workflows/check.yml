@@ -1,0 +1,27 @@
+name: Database tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: SQL, storage and protocol tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+      - name: Build and compare results
+        run: make check CFLAGS="-std=gnu11 -O2 -Wall -Wextra -Werror"
+      - name: Check memory safety
+        run: make sanitize
