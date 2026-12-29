@@ -1,113 +1,43 @@
 # miniDB
 
-一个使用 C 语言编写的简单数据库教程项目。
+miniDB 是一个用 C 编写的单机数据库项目，参考 PostgreSQL 的关系模型、查询执行和事务设计。早期版本从 [cstack/db_tutorial](https://github.com/cstack/db_tutorial) 起步。
 
-本项目参考了 [cstack/db_tutorial](https://github.com/cstack/db_tutorial)，感谢原作者提供的优秀教程和清晰的实现思路。
+## 快速开始
 
-## 开发环境
+在 Linux 或 WSL 2 的 Ubuntu 终端中运行以下命令。
 
-项目使用 WSL 2、Ubuntu、GCC 和 GNU Make 编译运行。
-
-### 安装 WSL 和 Ubuntu
-
-在 Windows PowerShell 中执行：
-
-```powershell
-wsl --install -d Ubuntu
-```
-
-安装完成后，启动 Ubuntu：
-
-```powershell
-wsl -d Ubuntu
-```
-
-### 安装编译工具
-
-进入 Ubuntu 后执行：
-
-```bash
-sudo apt update
-sudo apt install ruby-full ruby-dev ruby-bundler build-essential
-```
-
-如果要运行测试，在项目目录中执行：
-
-```bash
-bundle config set --local path vendor/bundle
-bundle install
-```
-
-## 编译和运行
-
-克隆仓库后，在 Ubuntu/WSL 终端中进入项目目录：
-
-```bash
-cd miniDB
-```
-
-编译项目：
-
-```bash
+```sh
+sudo apt-get install build-essential
+git clone https://github.com/sinxy-sai/mini-database.git
+cd mini-database
 make db
+./db mydb.db
 ```
 
-运行项目：
-
-```bash
-make run
-```
-
-也可以直接运行编译生成的程序：
-
-```bash
-./db
-```
-
-程序启动后会显示 `db >`，输入以下命令退出：
+输入以下命令后，再次打开同一文件可以读到写入的行。
 
 ```text
+insert 1 alice alice@example.com
+select
+.btree
 .exit
 ```
 
-## Makefile 命令
+## 存储
 
-```bash
-make db       # 编译 db.c
-make run      # 编译并运行程序
-make clean    # 清理编译文件和数据库文件
-make format   # 使用 clang-format 格式化 C 文件
-make test     # 运行测试
+当前文件包含一棵按无符号整数 ID 排序的 B+ 树，每页 4 KiB。叶页保存固定的 ID、用户名和邮箱，游标沿叶页链顺序扫描。页缓存随访问增长。一个文件同时只允许一个进程打开，正常退出时写回，异常中止可能丢失数据。请使用测试数据。
+
+## 开发和测试
+
+```sh
+sudo apt-get install ruby-full ruby-dev ruby-bundler
+bundle config set --local path vendor/bundle
+bundle install
+make test
 ```
 
-如果使用 VS Code，可以安装 WSL 扩展，并通过命令面板执行 `WSL: Reopen Folder in WSL`，然后在 VS Code 的 Ubuntu 终端中运行上述命令。
-
-## 项目范围与当前限制
-
-完成当前教程后，miniDB 是一个教学性质的、SQLite-like 的单表数据库原型，而不是完整的数据库系统。
-
-项目已经覆盖了一个最小存储引擎闭环：
-
-- REPL、语句解析与执行
-- 行数据序列化
-- Pager 和页式持久化
-- B-Tree 查找、叶节点分裂和内部节点分裂
-- 游标和叶节点顺序扫描
-
-但它仍然缺少真正数据库系统中的许多重要能力：
-
-- 完整 SQL 语法、`UPDATE`、`DELETE`、`WHERE`、多表和 `JOIN`
-- 数据类型系统和 `NULL` 语义
-- 表达式系统、查询计划和查询优化器
-- 完整的 Buffer Pool 设计，包括页替换、固定页和脏页管理
-- 事务、`COMMIT`、`ROLLBACK`、锁和 MVCC
-- WAL、崩溃恢复和故障处理
-- 并发客户端、网络协议和用户权限
-- 备份、复制和高可用能力
-
-项目中的 Pager 和页缓存是简化实现，不能等同于生产数据库中的完整 Buffer Pool。`SQLite-like` 仅表示整体学习方向和交互形式相似，不代表兼容 SQLite 的 SQL 语法或文件格式。
-
-后续开发将继续参考其他数据库教程，在此基础上逐步扩展 miniDB。
+`make run` 使用当前目录下的 `mydb.db`，`make clean` 只清理编译产物。
+测试在独立的临时目录中运行。
 
 ## 发布 Release
 
