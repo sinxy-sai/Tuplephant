@@ -32,6 +32,7 @@ typedef struct {
     char name[NAME_LEN];
     uint32_t first, last, count, primary;
     Column cols[MAX_COLS];
+    uint32_t indexes[MAX_COLS];
 } Schema;
 
 typedef struct {
@@ -47,7 +48,19 @@ typedef struct {
     uint16_t count, end;
 } HeapHeader;
 
+typedef struct {
+    uint32_t page;
+    uint16_t slot;
+} Tid;
+#define LEAVES (PAGE_BYTES / sizeof(uint32_t) - 1)
+#define ENTRIES (PAGE_BYTES / sizeof(Tid))
+typedef struct {
+    uint32_t count, leaves[LEAVES];
+} Directory;
+
 typedef union {
+    Directory directory;
+    Tid entries[ENTRIES];
     Catalog catalog;
     Schema schema;
     HeapHeader heap;
@@ -82,6 +95,7 @@ struct DB {
     Store store;
     bool transaction, failed, locked;
     Arena *arena;
+    size_t temporary;
     jmp_buf recover;
     char error[256], tag[64];
     Output output;
@@ -103,10 +117,6 @@ uint32_t new_page(DB *db);
 void recycle_page(DB *db, uint32_t id);
 
 typedef struct {
-    uint32_t page;
-    uint16_t slot;
-} Tid;
-typedef struct {
     uint32_t id;
     Schema schema;
 } Table;
@@ -121,10 +131,16 @@ Table table_at(DB *db, uint32_t id);
 int field(DB *db, const Schema *schema, const char *name);
 void create_table(DB *db, Schema *s);
 void drop_table(DB *db, Table table);
+void fetch_row(DB *db, Table *t, Tid tid, Value *out);
+void rebuild_indexes(DB *db, Table *t);
+void release_index(DB *db, uint32_t root);
+void define_index(DB *db, const char *name, Table *table, int column);
+void index_fetch(DB *db, Table *t, uint32_t root, unsigned n, Value *row);
 void check_constraints(DB *db, Table table);
 bool scan_next(DB *db, Scan *scan, Value *values, Tid *tid);
 void insert_row(DB *db, Table *table, Value *values);
 void remove_row(DB *db, Tid tid);
+unsigned hash_value(unsigned hash, Value v);
 int compare(Value a, Value b);
 bool sql(DB *db, const char *source);
 int export_legacy(const char *path);

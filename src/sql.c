@@ -8,6 +8,18 @@ static void primary(Parser *p, Schema *s, uint32_t mask) {
 }
 static void create(Parser *p) {
     DB *db = p->db;
+    if (take(p, "index")) {
+        const char *name = identifier(p);
+        need(p, "on");
+        Table table = lookup(db, identifier(p));
+        need(p, "(");
+        int j = field(db, &table.schema, identifier(p));
+        need(p, ")");
+        finish(p);
+        define_index(db, name, &table, j);
+        strcpy(db->tag, "CREATE INDEX");
+        return;
+    }
     need(p, "table");
     Schema s = {0};
     strcpy(s.name, identifier(p));
@@ -245,11 +257,18 @@ static void execute(Parser *p) {
     if (take(p, "create"))
         create(p);
     else if (take(p, "drop")) {
-        need(p, "table");
-        Table t = lookup(db, identifier(p));
-        finish(p);
-        drop_table(db, t);
-        strcpy(db->tag, "DROP TABLE");
+        if (take(p, "index")) {
+            const char *name = identifier(p);
+            finish(p);
+            define_index(db, name, NULL, 0);
+            strcpy(db->tag, "DROP INDEX");
+        } else {
+            need(p, "table");
+            Table t = lookup(db, identifier(p));
+            finish(p);
+            drop_table(db, t);
+            strcpy(db->tag, "DROP TABLE");
+        }
     } else if (take(p, "insert"))
         insert(p);
     else if (take(p, "update"))
@@ -259,8 +278,11 @@ static void execute(Parser *p) {
     else if (take(p, "show"))
         show(p);
     else if (take(p, "select"))
-        query(p);
-    else
+        query(p, false);
+    else if (take(p, "explain")) {
+        need(p, "select");
+        query(p, true);
+    } else
         fail(db, "unsupported statement near '%s'", p->token);
     if (!db->transaction)
         commit(db);

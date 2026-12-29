@@ -31,6 +31,9 @@ void *reserve(DB *db, size_t bytes) {
     Arena *block = db->arena;
     if (!block || block->left < bytes) {
         size_t size = bytes > 16384 ? bytes : 16384;
+        if (size > 128u * 1024 * 1024 - db->temporary)
+            fail(db, "statement memory limit exceeded");
+        db->temporary += size;
         block = calloc(1, sizeof *block + size);
         if (!block)
             fail(db, "out of memory");
@@ -43,6 +46,7 @@ void *reserve(DB *db, size_t bytes) {
 }
 
 void release_all(DB *db) {
+    db->temporary = 0;
     while (db->arena) {
         Arena *block = db->arena;
         db->arena = block->prev;

@@ -86,6 +86,8 @@ void drop_table(DB *db, Table table) {
         recycle_page(db, page);
         page = next;
     }
+    for (unsigned i = 0; i < table.schema.count; i++)
+        release_index(db, table.schema.indexes[i]);
     recycle_page(db, table.id);
     Catalog *root = &edit_page(db, 0)->catalog;
     root->count--;
@@ -138,6 +140,14 @@ static void decode(DB *db, const Schema *s, const unsigned char *p, size_t size,
     }
     if (p != end)
         fail(db, "tuple length mismatch");
+}
+
+void fetch_row(DB *db, Table *t, Tid tid, Value *out) {
+    const Page *p = read_page(db, tid.page);
+    Slot slot = slot_at(db, p, tid.slot);
+    if (!slot.size)
+        fail(db, "invalid index reference");
+    decode(db, &t->schema, p->bytes + slot.offset, slot.size, out);
 }
 
 bool scan_next(DB *db, Scan *scan, Value *values, Tid *tid) {
@@ -257,6 +267,15 @@ void remove_row(DB *db, Tid tid) {
     p->heap.end += deleted.size;
 }
 
+unsigned hash_value(unsigned hash, Value v) {
+    if (v.type == TEXT) {
+        for (const unsigned char *s = (const unsigned char *)v.text; *s; s++)
+            hash = hash * 31 + *s;
+        return hash;
+    }
+    return hash * 31 + (uint64_t)v.number;
+}
+
 int compare(Value a, Value b) {
     if (!a.type || !b.type)
         return (a.type == NIL) - (b.type == NIL);
@@ -288,11 +307,7 @@ static Key **keys(DB *db, Table *t, uint32_t mask) {
             if (v.type == NIL)
                 missing = true;
             key[n++] = v;
-            if (v.type == TEXT) {
-                for (const unsigned char *s = (const unsigned char *)v.text; *s; s++)
-                    hash = hash * 31 + *s;
-            } else
-                hash = hash * 31 + (uint64_t)v.number;
+            hash = hash_value(hash, v);
         }
         if (missing)
             continue;
@@ -338,10 +353,7 @@ void check_constraints(DB *db, Table table) {
                 Value v = row[i];
                 if (!v.type)
                     continue;
-                unsigned hash = v.number;
-                if (v.type == TEXT)
-                    for (const unsigned char *p = (const unsigned char *)v.text; *p; p++)
-                        hash = hash * 31 + *p;
+                unsigned hash = hash_value(0, v);
                 Key *k = index[hash % BUCKETS];
                 while (k && compare(k->values[0], v))
                     k = k->next;
@@ -350,4 +362,5 @@ void check_constraints(DB *db, Table table) {
             }
         }
     }
+    rebuild_indexes(db, &table);
 }

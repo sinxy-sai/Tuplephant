@@ -42,6 +42,24 @@ SELECT name, balance FROM accounts WHERE balance >= 600;
 - 默认每条语句自动提交。显式事务内出错后须回滚，失败事务的 `COMMIT` 会回滚。客户端断开丢弃未提交修改。并发会话读各自的快照，同一版本上只有第一个写事务能提交，冲突后需重试整笔事务。
 - [存储格式与恢复](docs/storage.md) 采用 4 KiB 堆页和只追加的事务日志。目前面向小型实验数据，每个库最多 96 张表，每张表最多 24 列，一行必须能放进一页。SQL 语法和文件格式均为 miniDB 自定义。请勿用于生产数据。
 
+## 查询与索引
+
+```sh
+./db --sql stars.db < examples/stars.sql
+```
+
+[收藏示例](examples/stars.sql) 通过三张表保存用户、仓库和 Star。以下查询会保留没有收藏的用户，依次返回 Alice 2、Bob 1、Cam 0。
+
+```sql
+SELECT u.name, COUNT(s.repo_id) AS favorites
+FROM users u LEFT JOIN stars s ON s.user_id = u.id
+GROUP BY u.name ORDER BY favorites DESC, u.name;
+```
+
+- 查询支持 `INNER JOIN`、`LEFT JOIN`、`DISTINCT`、`GROUP BY`、`COUNT`、`SUM`、`MIN`、`MAX`、多列排序、`LIMIT` 与 `OFFSET`。最多连接 8 个表，排序和分组各最多 8 个键。聚合函数可作为输出列，排序可引用输出别名。
+- 单列唯一键和主键在写入时自动建立索引。其他列可用 `CREATE INDEX stars_by_user ON stars(user_id);` 建立单列索引，用 `DROP INDEX stars_by_user;` 删除。
+- `EXPLAIN SELECT * FROM stars WHERE user_id = 1;` 显示执行计划。优化器按规则为简单等值或范围谓词选择索引，连接按书写顺序执行。排序、分组和查询结果在内存完成，每条语句的临时分配区上限为 128 MiB。
+
 ## 旧文件迁移
 
 `./db old.db` 可以继续使用已有的单表 B+ 树文件和原命令。新建 SQL 数据库推荐显式使用 `--sql`。需要迁移时，请选择新的目标文件，先备份原文件，再运行以下命令。

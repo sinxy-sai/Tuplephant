@@ -58,5 +58,5 @@ Type bind_expr(DB *db, Scope *scope, Expr *e);
 void predicate(DB *db, Scope *scope, Expr *e);
 Value evaluate(DB *db, Expr *e, const Value *row);
 bool matches(DB *db, Expr *e, const Value *row);
-void query(Parser *p);
+void query(Parser *p, bool explain);
 #endif
