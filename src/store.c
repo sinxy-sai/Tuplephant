@@ -75,8 +75,7 @@ static uint32_t crc(uint32_t c, const void *bytes, size_t n) {
     }
     return c;
 }
-static void io(DB *db, bool write, off_t at, void *buf, size_t n) {
-    int fd = db->store.fd;
+static void io(DB *db, int fd, bool write, off_t at, void *buf, size_t n) {
     while (n) {
         ssize_t r = write ? pwrite(fd, buf, n, at) : pread(fd, buf, n, at);
         if (r < 0 && errno == EINTR)
@@ -96,13 +95,7 @@ static void lock(DB *db, int mode) {
     db->locked = mode != LOCK_UN;
 }
 
-void open_store(DB *db, const char *path) {
-    uint16_t probe = 1;
-    if (*(unsigned char *)&probe != 1)
-        fail(db, "little endian required");
-    db->store.fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (db->store.fd < 0)
-        fail(db, "cannot open %s: %s", path, strerror(errno));
+static void sync_directory(DB *db, const char *path) {
     // Sync the directory entry as well as the first commit's file contents.
     char *dir = reserve(db, strlen(path) + 2);
     strcpy(dir, path);
@@ -118,7 +111,22 @@ void open_store(DB *db, const char *path) {
     close(parent);
     if (rc < 0)
         fail(db, "cannot sync database directory");
+}
+
+static void load_store(DB *db, const char *path, bool readonly) {
+    uint16_t probe = 1;
+    if (*(unsigned char *)&probe != 1)
+        fail(db, "little endian required");
+    db->store.fd = open(path, (readonly ? O_RDONLY : O_RDWR | O_CREAT) | O_CLOEXEC, 0600);
+    if (db->store.fd < 0)
+        fail(db, "cannot open %s: %s", path, strerror(errno));
+    if (!readonly)
+        sync_directory(db, path);
     refresh(db);
+}
+
+void open_store(DB *db, const char *path) {
+    load_store(db, path, false);
 }
 
 static uint32_t allocate(DB *db) {
@@ -168,7 +176,7 @@ const Page *read_page(DB *db, uint32_t id) {
     size_t slot = id % CACHE_SIZE;
     if (s->cache[slot].offset != m.offset) {
         s->cache[slot].offset = 0;
-        io(db, false, m.offset, &s->cache[slot].data, PAGE_BYTES);
+        io(db, db->store.fd, false, m.offset, &s->cache[slot].data, PAGE_BYTES);
         s->cache[slot].offset = m.offset;
     }
     return &s->cache[slot].data;
@@ -223,14 +231,14 @@ void refresh(DB *db) {
     if (!s->revision && end && end < (off_t)sizeof(Header)) {
         uint32_t prefix = 0, magic = FRAME_MAGIC;
         size_t n = end < 4 ? end : 4;
-        io(db, false, 0, &prefix, n);
+        io(db, db->store.fd, false, 0, &prefix, n);
         if (memcmp(&prefix, &magic, n))
             fail(db, "unrecognized database file");
     }
     while (end - s->revision >= (off_t)sizeof(Header)) {
         off_t pos = s->revision;
         Header header;
-        io(db, false, pos, &header, sizeof header);
+        io(db, db->store.fd, false, pos, &header, sizeof header);
         if (header.magic != FRAME_MAGIC || !header.count || header.count != ~header.inverse)
             fail(db, "invalid miniDB transaction header");
         pos += sizeof header;
@@ -241,16 +249,16 @@ void refresh(DB *db) {
         // Validate before mutating the map. This also bounds recovery memory.
         for (uint32_t i = 0; i < header.count; i++) {
             Record r;
-            io(db, false, pos + i * sizeof r, &r, sizeof r);
+            io(db, db->store.fd, false, pos + i * sizeof r, &r, sizeof r);
             sum = crc(sum, &r, sizeof r);
         }
         uint32_t expected;
-        io(db, false, pos + length - sizeof expected, &expected, sizeof expected);
+        io(db, db->store.fd, false, pos + length - sizeof expected, &expected, sizeof expected);
         if (expected != ~sum)
             fail(db, "transaction checksum mismatch");
         for (uint32_t i = 0; i < header.count; i++) {
             uint32_t id;
-            io(db, false, pos, &id, sizeof id);
+            io(db, db->store.fd, false, pos, &id, sizeof id);
             if (id > s->count)
                 fail(db, "noncontiguous page allocation");
             if (id == s->count)
@@ -262,6 +270,26 @@ void refresh(DB *db) {
         s->committed = s->count;
     }
     lock(db, LOCK_UN);
+}
+
+static void write_frame(DB *db, int fd, off_t pos, uint32_t n, bool all) {
+    Store *s = &db->store;
+    Header header = {FRAME_MAGIC, n, ~n};
+    io(db, fd, true, pos, &header, sizeof header);
+    pos += sizeof header;
+    uint32_t sum = crc(~0u, &header, sizeof header);
+    for (uint32_t i = 0; i < s->count; i++) {
+        if (!all && !s->map[i].dirty)
+            continue;
+        Record record = {i, *read_page(db, i)};
+        io(db, fd, true, pos, &record, sizeof record);
+        sum = crc(sum, &record, sizeof record);
+        pos += sizeof record;
+    }
+    uint32_t footer = ~sum;
+    io(db, fd, true, pos, &footer, sizeof footer);
+    if (fdatasync(fd) < 0)
+        fail(db, "sync failed, commit outcome unknown");
 }
 
 void commit(DB *db) {
@@ -278,7 +306,7 @@ void commit(DB *db) {
     if (end != s->revision) {
         Header next;
         if (end - s->revision >= (off_t)sizeof next) {
-            io(db, false, s->revision, &next, sizeof next);
+            io(db, db->store.fd, false, s->revision, &next, sizeof next);
             if (next.magic != FRAME_MAGIC || !next.count || next.count != ~next.inverse ||
                 (uint64_t)(end - s->revision) >=
                     sizeof next + (uint64_t)next.count * sizeof(Record) + 4)
@@ -287,24 +315,8 @@ void commit(DB *db) {
         if (ftruncate(s->fd, s->revision) < 0)
             fail(db, "cannot trim incomplete transaction");
     }
-    off_t pos = s->revision;
-    Header header = {FRAME_MAGIC, n, ~n};
-    io(db, true, pos, &header, sizeof header);
-    pos += sizeof header;
-    uint32_t sum = crc(~0u, &header, sizeof header);
-    for (uint32_t i = 0; i < s->count; i++) {
-        if (!s->map[i].dirty)
-            continue;
-        Record record = {i, *s->map[i].dirty};
-        io(db, true, pos, &record, sizeof record);
-        sum = crc(sum, &record, sizeof record);
-        pos += sizeof record;
-    }
-    uint32_t footer = ~sum;
-    io(db, true, pos, &footer, sizeof footer);
-    if (fdatasync(s->fd) < 0)
-        fail(db, "sync failed, commit outcome unknown");
-    pos = s->revision + sizeof header;
+    write_frame(db, s->fd, s->revision, n, false);
+    off_t pos = s->revision + sizeof(Header);
     for (uint32_t i = 0; i < s->count; i++) {
         if (!s->map[i].dirty)
             continue;
@@ -312,6 +324,56 @@ void commit(DB *db) {
         pos += sizeof(Record);
     }
     s->committed = s->count;
-    s->revision = pos + sizeof footer;
+    s->revision = pos + sizeof(uint32_t);
     discard(db);
+}
+
+// The source is append-only. Its committed offsets remain valid after
+// refresh releases the shared lock, even if another writer commits.
+static int copy_snapshot(DB *db, const char *source, const char *target, char *temp) {
+    volatile int fd = -1;
+    if (setjmp(db->recover)) {
+        if (fd >= 0) {
+            close(fd);
+            unlink(temp);
+        }
+        fprintf(stderr, "ERROR: %s\n", db->error);
+        return 1;
+    }
+    load_store(db, source, true);
+    if (!db->store.count && file_size(db))
+        fail(db, "no complete snapshot");
+    fd = mkstemp(temp);
+    if (fd < 0)
+        fail(db, "cannot create backup: %s", strerror(errno));
+    if (db->store.count)
+        write_frame(db, fd, 0, db->store.count, true);
+    else if (fdatasync(fd) < 0)
+        fail(db, "cannot sync empty backup");
+    // Publish a complete file atomically. link never replaces an existing name.
+    if (link(temp, target) < 0)
+        fail(db, "cannot publish backup: %s", strerror(errno));
+    if (unlink(temp) < 0)
+        fail(db, "cannot remove backup staging file");
+    close(fd);
+    fd = -1;
+    sync_directory(db, target);
+    return 0;
+}
+
+int backup(const char *source, const char *target) {
+    DB *db = calloc(1, sizeof *db);
+    char *temp = malloc(strlen(target) + sizeof ".XXXXXX");
+    if (!db || !temp) {
+        free(temp);
+        free(db);
+        return 1;
+    }
+    db->store.fd = -1;
+    sprintf(temp, "%s.XXXXXX", target);
+    int rc = copy_snapshot(db, source, target, temp);
+    close_store(db);
+    free(db);
+    free(temp);
+    return rc;
 }

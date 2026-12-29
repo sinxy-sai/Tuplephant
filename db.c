@@ -122,6 +122,8 @@ static bool legacy_command(const char *line) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--backup"))
+        return backup(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--serve"))
         return serve(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "--export-legacy"))
@@ -129,7 +131,8 @@ int main(int argc, char **argv) {
     bool force = argc == 3 && !strcmp(argv[1], "--sql");
     if (argc != 2 && !force) {
         fprintf(stderr,
-                "Usage: %s [--sql | --export-legacy] DATABASE | --serve DATABASE DIRECTORY\n",
+                "Usage: %s [--sql | --export-legacy] DATABASE | --serve DATABASE DIRECTORY | "
+                "--backup SOURCE NEW_FILE\n",
                 argv[0]);
         return 1;
     }
