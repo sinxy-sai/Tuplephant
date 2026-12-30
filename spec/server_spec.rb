@@ -8,10 +8,10 @@ describe 'PostgreSQL simple query protocol' do
     dir = File.dirname(@file)
     @socket = File.join(dir, '.s.PGSQL.5432')
     error, log = IO.pipe
-    pid = Process.spawn('./db', '--serve', @file, dir, err: log)
+    pid = Process.spawn('./tuplephant', '--serve', @file, dir, err: log)
     log.close
     Timeout.timeout(8) do
-      expect(error.gets).to include('listening')
+      expect(error.gets).to include('Tuplephant listening')
       yield
     end
   ensure
@@ -35,10 +35,12 @@ describe 'PostgreSQL simple query protocol' do
     client = UNIXSocket.new(@socket)
     client.write([8, 80877103].pack('NN'))
     expect(client.read(1)).to eq('N')
-    data = [196608].pack('N') + "user\0local\0database\0mini\0\0"
+    data = [196608].pack('N') + "user\0local\0database\0tuplephant\0\0"
     client.write([data.bytesize + 4].pack('N') + data)
     frames = response(client)
     expect(frames.first).to eq(['R', [0].pack('N')])
+    params = frames.filter_map { |tag, data| data.split("\0") if tag == 'S' }.to_h
+    expect(params.fetch('server_version')).to include('Tuplephant')
     expect(frames.last).to eq(['Z', 'I'])
     client
   end
@@ -52,7 +54,7 @@ describe 'PostgreSQL simple query protocol' do
     dir = File.join(File.dirname(@file), 'shared')
     Dir.mkdir(dir)
     File.chmod(0755, dir)
-    _, err, status = Open3.capture3('./db', '--serve', @file, dir)
+    _, err, status = Open3.capture3('./tuplephant', '--serve', @file, dir)
     expect(status).not_to be_success
     expect(err).to include('private socket directory')
   end

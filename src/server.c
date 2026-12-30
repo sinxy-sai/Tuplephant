@@ -1,4 +1,4 @@
-#include "mini.h"
+#include "tuplephant.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -105,7 +105,7 @@ static bool startup(int fd, FILE *out) {
     }
     message(out, 'R', 4);
     number(out, 0);
-    parameter(out, "server_version", "0.2 (miniDB)");
+    parameter(out, "server_version", "0.2 (Tuplephant)");
     parameter(out, "client_encoding", "UTF8");
     parameter(out, "server_encoding", "UTF8");
     parameter(out, "standard_conforming_strings", "on");
@@ -315,7 +315,7 @@ int serve(const char *path, const char *dir) {
         close(listener);
         return 1;
     }
-    fprintf(stderr, "miniDB listening on %s\n", address.sun_path);
+    fprintf(stderr, "Tuplephant listening on %s\n", address.sun_path);
     while (!stopping) {
         int fd = accept(listener, NULL, NULL);
         if (fd < 0) {

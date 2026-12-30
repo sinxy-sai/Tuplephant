@@ -16,7 +16,7 @@ describe 'relational storage' do
     _, status = Open3.capture2('./db', old, stdin_data: script)
     expect(status).to be_success
     before = File.binread(old)
-    dump, status = Open3.capture2('./db', '--export-legacy', old)
+    dump, status = Open3.capture2('./tuplephant', '--export-legacy', old)
     expect(status).to be_success
     expect(File.binread(old)).to eq(before)
     execute(dump)

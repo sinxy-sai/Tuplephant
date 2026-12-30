@@ -9,7 +9,7 @@ describe 'query plans' do
       CREATE TABLE repos (id INT PRIMARY KEY, name TEXT);
       CREATE TABLE stars (u INT REFERENCES users(id), r INT REFERENCES repos(id), PRIMARY KEY (u,r));
       INSERT INTO users VALUES (1,'Alice'), (2,'Bob'), (3,'Cam');
-      INSERT INTO repos VALUES (10,'mini-database'), (20,'mini-shell');
+      INSERT INTO repos VALUES (10,'Tuplephant'), (20,'mini-shell');
       INSERT INTO stars VALUES (1,10), (2,10), (1,20);
     SQL
   end
@@ -23,11 +23,11 @@ describe 'query plans' do
       GROUP BY u.name ORDER BY favorites DESC, u.name;
     SQL
     expect(execute(sql)).to eq(['name | favorites | first_repo',
-      'Alice | 2 | mini-database', 'Bob | 1 | mini-database', 'Cam | 0 | NULL', 'SELECT 3'])
+      'Alice | 2 | Tuplephant', 'Bob | 1 | Tuplephant', 'Cam | 0 | NULL', 'SELECT 3'])
     expect(execute('EXPLAIN ' + sql)).to include('Left Nested Loop -> Seq Scan on s')
     execute('CREATE INDEX star_user ON stars(u);')
     expect(execute('EXPLAIN ' + sql)).to include('Left Nested Loop -> Index Scan on s.u using star_user')
-    expect(execute(sql)).to include('Cam | 0 | NULL', 'Alice | 2 | mini-database')
+    expect(execute(sql)).to include('Cam | 0 | NULL', 'Alice | 2 | Tuplephant')
     expect(execute('SELECT u.name FROM stars s JOIN users u ON u.id=s.u WHERE s.r=20;'))
       .to eq(%w[name Alice] + ['SELECT 1'])
     execute('SELECT id FROM users u JOIN repos r ON u.id=r.id;', error: 'ambiguous')

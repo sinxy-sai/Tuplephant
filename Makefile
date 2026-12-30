@@ -2,18 +2,24 @@ CC = gcc
 CFLAGS ?= -std=gnu11 -Wall -Wextra -O2
 SOURCES = db.c $(wildcard src/*.c)
 
-.PHONY: run clean test check sanitize format
+.PHONY: all run clean test check sanitize format
 
-db: $(SOURCES) $(wildcard src/*.h)
+all: tuplephant db
+
+tuplephant: $(SOURCES) $(wildcard src/*.h)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOURCES) $(LDFLAGS) -o $@
 
-run: db
-	./db mydb.db
+# Keep existing scripts and legacy database commands working.
+db: tuplephant
+	ln -sf tuplephant db
+
+run: all
+	./tuplephant mydb.db
 
 clean:
-	$(RM) db
+	$(RM) tuplephant db
 
-test: db
+test: all
 	bundle exec rspec
 
 check: test
@@ -21,7 +27,7 @@ check: test
 
 sanitize:
 	$(MAKE) -B check CFLAGS="-std=gnu11 -g -O1 -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie"
-	$(RM) db
+	$(RM) tuplephant db
 
 format:
 	clang-format -i db.c $(filter-out src/legacy.c,$(wildcard src/*.c)) src/*.h

@@ -1,5 +1,5 @@
-#ifndef MINI_H
-#define MINI_H
+#ifndef TUPLEPHANT_H
+#define TUPLEPHANT_H
 #include <setjmp.h>
 #include <stdbool.h>
 #include <stdint.h>

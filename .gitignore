@@ -1,5 +1,6 @@
 .vscode/
-db
+/tuplephant
+/db
 .bundle/
 vendor/
 Gemfile.lock

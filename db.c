@@ -1,10 +1,24 @@
-#include "src/mini.h"
+#include "src/tuplephant.h"
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+static const char *const sql_prompt = "tuplephant> ";
+
+static void usage(FILE *out, const char *program) {
+    fprintf(out,
+            "Tuplephant — a single-node relational database\n\n"
+            "Usage:\n"
+            "  %s --sql DATABASE            Run SQL interactively or from stdin\n"
+            "  %s --serve DATABASE DIR      Listen on a private Unix socket\n"
+            "  %s --backup SOURCE NEW_FILE  Copy a committed snapshot\n"
+            "  %s --export-legacy DATABASE  Write legacy rows to stdout as SQL\n"
+            "  %s DATABASE                  Detect SQL or legacy format\n",
+            program, program, program, program, program);
+}
 
 static void headings(void *ctx, int n, const char **names, Type *types) {
     (void)ctx;
@@ -62,8 +76,8 @@ static int shell(DB *db, char *line) {
     bool ok = true;
     for (;;) {
         if (!line) {
-            if (isatty(0))
-                printf("%s", pending ? "... " : "db > ");
+            if (isatty(STDIN_FILENO))
+                fputs(pending ? "... " : sql_prompt, stdout);
             fflush(stdout);
             size_t cap = 0;
             if (getline(&line, &cap, stdin) < 0) {
@@ -122,6 +136,10 @@ static bool legacy_command(const char *line) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+        usage(stdout, argv[0]);
+        return 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "--backup"))
         return backup(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--serve"))
@@ -130,10 +148,7 @@ int main(int argc, char **argv) {
         return export_legacy(argv[2]);
     bool force = argc == 3 && !strcmp(argv[1], "--sql");
     if (argc != 2 && !force) {
-        fprintf(stderr,
-                "Usage: %s [--sql | --export-legacy] DATABASE | --serve DATABASE DIRECTORY | "
-                "--backup SOURCE NEW_FILE\n",
-                argv[0]);
+        usage(stderr, argv[0]);
         return 1;
     }
     const char *path = argv[argc - 1];
@@ -151,7 +166,7 @@ int main(int argc, char **argv) {
             return legacy_main(path, NULL);
         if (first == EOF) {
             size_t cap = 0;
-            printf("db > ");
+            fputs(isatty(STDIN_FILENO) ? sql_prompt : "db > ", stdout);
             fflush(stdout);
             if (getline(&line, &cap, stdin) < 0) {
                 free(line);
