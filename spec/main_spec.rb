@@ -1,10 +1,16 @@
+require 'tmpdir'
+
 describe 'database' do
-  before do
-    `rm -rf test.db`
+  around do |example|
+    Dir.mktmpdir do |dir|
+      @file = File.join(dir, 'test.db')
+      example.run
+    end
   end
+
   def run_script(commands)
     raw_output = nil
-    IO.popen("./db test.db", "r+") do |pipe|
+    IO.popen(["./db", @file], "r+") do |pipe|
       commands.each do |command|
         begin
           pipe.puts command
@@ -18,6 +24,7 @@ describe 'database' do
       # Read entire output
       raw_output = pipe.gets(nil)
     end
+    expect($?).to be_success
     raw_output.split("\n")
   end
 
@@ -35,17 +42,30 @@ describe 'database' do
     ])
   end
 
-  # it 'prints error message when table is full' do
-  #   script = (1..1401).map do |i|
-  #     "insert #{i} user#{i} person#{i}@example.com"
-  #   end
-  #   script << ".exit"
-  #   result = run_script(script)
-  #   expect(result.last(2)).to match_array([
-  #     "db > Executed.",
-  #     "db > Need to implement splitting internal node",
-  #   ])
-  # end
+  it 'checks keys in the target leaf after the first split and reopen' do
+    run_script((1..14).map { |id| "insert #{id} u#{id} e" } + [".exit"])
+    result = run_script(["insert 10 other e", "insert 2 other e", "select", ".exit"])
+    expect(result.count("db > Error: Duplicate key.")).to eq(2)
+    expect(result.grep(/other/)).to be_empty
+    expect(result.grep(/u10/)).to eq(["(10, u10, e)"])
+  end
+
+  it 'keeps rows ordered across cascading splits, EOF and more than 100 pages' do
+    ids = (1..1400).to_a
+    ids.shuffle(random: Random.new(42)).each_slice(200) do |batch|
+      result = run_script(batch.map { |i| "insert #{i} u e" })
+      expect(result.count("db > Executed.")).to eq(batch.size)
+    end
+    result = run_script(["insert 922 bad e", "select", ".exit"])
+    expect(result.first).to eq("db > Error: Duplicate key.")
+    expect(result.join.scan(/\((\d+), u, e\)/).flatten.map(&:to_i)).to eq(ids)
+  end
+
+  it 'rejects invalid IDs and extra fields without storing a row' do
+    result = run_script(["insert abc u e", "insert 4294967296 u e", "insert 0 u e x", "select", ".exit"])
+    expect(result.count("db > Syntax error. Could not parse statement.")).to eq(3)
+    expect(result.grep(/u, e/)).to be_empty
+  end
 
   it 'allows inserting strings that are the maximum length' do
     long_username = "a"*32
@@ -270,6 +290,7 @@ describe 'database' do
       ".exit",
     ]
     result = run_script(script)
+    expect(result.grep(/leaf \(size/).size).to eq(4)
   end
 
   it 'allows printing out the structure of a 7-leaf-node btree' do

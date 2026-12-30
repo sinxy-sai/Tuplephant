@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/file.h>
 
 typedef struct
 {
@@ -107,7 +108,9 @@ void deserialize_row(void *source, Row *destination)
 }
 
 const uint32_t PAGE_SIZE = 4096;
-#define TABLE_MAX_PAGES 100
+// The on-disk headers and 297-byte leaf cells are not naturally aligned.
+// Keep the original layout and let GCC/Clang generate unaligned accesses.
+typedef uint32_t PageWord __attribute__((aligned(1), may_alias));
 
 /*
  * Leaf Node Body Layout
@@ -123,9 +126,10 @@ const uint32_t LEAF_NODE_MAX_CELLS = LEAF_NODE_SPACE_FOR_CELLS / LEAF_NODE_CELL_
 typedef struct
 {
     int file_descriptor;
-    uint32_t file_length;
+    uint32_t disk_pages;
+    uint32_t capacity;
     uint32_t num_pages;
-    void *pages[TABLE_MAX_PAGES];
+    void **pages;
 } Pager;
 
 typedef struct
@@ -144,7 +148,7 @@ typedef struct
 
 void print_row(Row *row)
 {
-    printf("(%d, %s, %s)\n", row->id, row->username, row->email);
+    printf("(%u, %s, %s)\n", row->id, row->username, row->email);
 }
 
 Pager *pager_open(const char *filename)
@@ -155,63 +159,74 @@ Pager *pager_open(const char *filename)
         printf("Unable to open file\n");
         exit(EXIT_FAILURE);
     }
-    off_t file_length = lseek(fd, 0, SEEK_END);
-    Pager *pager = (Pager *)malloc(sizeof(Pager));
-    pager->file_descriptor = fd;
-    pager->file_length = file_length;
-    pager->num_pages = (file_length / PAGE_SIZE);
-    if (file_length % PAGE_SIZE != 0)
+    if (flock(fd, LOCK_EX | LOCK_NB) == -1)
     {
-        printf("Db file is not a whole number of pages. Corrupt file.\n");
+        perror("Cannot lock database");
+        exit(EXIT_FAILURE);
+    }
+    off_t length = lseek(fd, 0, SEEK_END);
+    if (length < 0 || length % PAGE_SIZE || length / PAGE_SIZE >= UINT32_MAX)
+    {
+        fprintf(stderr, "Invalid database size\n");
         exit(EXIT_FAILURE);
     }
 
-    for (uint32_t i = 0; i < TABLE_MAX_PAGES; i++)
-    {
-        pager->pages[i] = NULL;
-    }
+    Pager *pager = calloc(1, sizeof(Pager));
+    if (!pager) exit(EXIT_FAILURE);
+    pager->file_descriptor = fd;
+    pager->num_pages = pager->disk_pages = length / PAGE_SIZE;
     return pager;
+}
+
+static void page_io(Pager *pager, uint32_t number, bool writing)
+{
+    char *page = pager->pages[number];
+    size_t done = 0;
+    while (done < PAGE_SIZE)
+    {
+        off_t offset = (off_t)number * PAGE_SIZE + done;
+        int fd = pager->file_descriptor;
+        ssize_t n = writing ? pwrite(fd, page + done, PAGE_SIZE - done, offset)
+                            : pread(fd, page + done, PAGE_SIZE - done, offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0)
+        {
+            fprintf(stderr, "Failed to %s page %u\n", writing ? "write" : "read", number);
+            exit(EXIT_FAILURE);
+        }
+        done += n;
+    }
 }
 
 void *get_page(Pager *pager, uint32_t page_num)
 {
-    if (page_num > TABLE_MAX_PAGES)
+    if (page_num > pager->num_pages || page_num == UINT32_MAX)
     {
-        printf("Tried to fetch page number out of bounds. %d > %d\n", page_num, TABLE_MAX_PAGES);
+        fprintf(stderr, "Invalid page %u\n", page_num);
         exit(EXIT_FAILURE);
     }
-
+    if (page_num >= pager->capacity)
+    {
+        size_t count = (size_t)page_num * 2 + 16;
+        if (count > UINT32_MAX) count = UINT32_MAX;
+        if (count > SIZE_MAX / sizeof(void *)) exit(EXIT_FAILURE);
+        void **pages = realloc(pager->pages, count * sizeof(void *));
+        if (!pages) exit(EXIT_FAILURE);
+        memset(pages + pager->capacity, 0, (count - pager->capacity) * sizeof(void *));
+        pager->pages = pages;
+        pager->capacity = count;
+    }
     if (pager->pages[page_num] == NULL)
     {
-        // 缓存未命中，分配内存并从文件中加载
-        void *page = malloc(PAGE_SIZE);
-        uint32_t num_pages = pager->file_length / PAGE_SIZE;
-
-        if (pager->file_length % PAGE_SIZE)
-        {
-            num_pages += 1;
-        }
-
-        if (page_num <= num_pages)
-        {
-            lseek(pager->file_descriptor, page_num * PAGE_SIZE, SEEK_SET);
-            ssize_t bytes_read = read(pager->file_descriptor, page, PAGE_SIZE);
-            if (bytes_read == -1)
-            {
-                printf("Error reading file: %d\n", errno);
-                exit(EXIT_FAILURE);
-            }
-        }
-        pager->pages[page_num] = page;
-        if (page_num >= pager->num_pages)
-        {
-            pager->num_pages = page_num + 1;
-        }
+        pager->pages[page_num] = calloc(1, PAGE_SIZE);
+        if (!pager->pages[page_num]) exit(EXIT_FAILURE);
+        if (page_num < pager->disk_pages) page_io(pager, page_num, false);
+        if (page_num == pager->num_pages) pager->num_pages++;
     }
     return pager->pages[page_num];
 }
 
-uint32_t *leaf_node_num_cells(void *node)
+PageWord *leaf_node_num_cells(void *node)
 {
     return node + LEAF_NODE_NUM_CELLS_OFFSET;
 }
@@ -221,12 +236,12 @@ void *leaf_node_cell(void *node, uint32_t cell_num)
     return node + LEAF_NODE_HEADER_SIZE + cell_num * LEAF_NODE_CELL_SIZE;
 }
 
-uint32_t *leaf_node_key(void *node, uint32_t cell_num)
+PageWord *leaf_node_key(void *node, uint32_t cell_num)
 {
     return leaf_node_cell(node, cell_num);
 }
 
-uint32_t *leaf_node_value(void *node, uint32_t cell_num)
+void *leaf_node_value(void *node, uint32_t cell_num)
 {
     return leaf_node_cell(node, cell_num) + LEAF_NODE_KEY_SIZE;
 }
@@ -310,22 +325,22 @@ const uint32_t INTERNAL_NODE_MAX_CELLS = 3;
 
 #define INVALID_PAGE_NUM UINT32_MAX
 
-uint32_t *internal_node_num_keys(void *node)
+PageWord *internal_node_num_keys(void *node)
 {
     return node + INTERNAL_NODE_NUM_KEYS_OFFSET;
 }
 
-uint32_t *internal_node_right_child(void *node)
+PageWord *internal_node_right_child(void *node)
 {
     return node + INTERNAL_NODE_RIGHT_CHILD_OFFSET;
 }
 
-uint32_t *internal_node_cell(void *node, uint32_t cell_num)
+PageWord *internal_node_cell(void *node, uint32_t cell_num)
 {
     return node + INTERNAL_NODE_HEADER_SIZE + cell_num * INTERNAL_NODE_CELL_SIZE;
 }
 
-uint32_t *internal_node_child(void *node, uint32_t child_num)
+PageWord *internal_node_child(void *node, uint32_t child_num)
 {
     uint32_t num_keys = *internal_node_num_keys(node);
     if (child_num > num_keys)
@@ -335,7 +350,7 @@ uint32_t *internal_node_child(void *node, uint32_t child_num)
     }
     else if (child_num == num_keys)
     {
-        uint32_t *right_child = internal_node_right_child(node);
+        PageWord *right_child = internal_node_right_child(node);
         if (*right_child == INVALID_PAGE_NUM)
         {
             printf("Tried to access right child of node, but was invalid page\n");
@@ -345,7 +360,7 @@ uint32_t *internal_node_child(void *node, uint32_t child_num)
     }
     else
     {
-        uint32_t *child = internal_node_cell(node, child_num);
+        PageWord *child = internal_node_cell(node, child_num);
         if (*child == INVALID_PAGE_NUM)
         {
             printf("Tried to access child %d of node, but was invalid page\n", child_num);
@@ -355,7 +370,7 @@ uint32_t *internal_node_child(void *node, uint32_t child_num)
     }
 }
 
-uint32_t *internal_node_key(void *node, uint32_t key_num)
+PageWord *internal_node_key(void *node, uint32_t key_num)
 {
     return (void *)internal_node_cell(node, key_num) + INTERNAL_NODE_CHILD_SIZE;
 }
@@ -382,7 +397,7 @@ void set_node_root(void *node, bool is_root)
     *((uint8_t *)(node + IS_ROOT_OFFSET)) = value;
 }
 
-uint32_t *leaf_node_next_leaf(void *node)
+PageWord *leaf_node_next_leaf(void *node)
 {
     return node + LEAF_NODE_NEXT_LEAF_OFFSET;
 }
@@ -408,7 +423,7 @@ void initialize_internal_node(void *node)
     *internal_node_right_child(node) = INVALID_PAGE_NUM;
 }
 
-uint32_t *node_parent(void *node)
+PageWord *node_parent(void *node)
 {
     return node + PARENT_POINTER_OFFSET;
 }
@@ -439,7 +454,7 @@ void create_new_root(Table *table, uint32_t right_child_page_num)
     if (get_node_type(left_child) == NODE_INTERNAL)
     {
         void *child;
-        for (int i = 0; i < *internal_node_num_keys(left_child); i++)
+        for (uint32_t i = 0; i < *internal_node_num_keys(left_child); i++)
         {
             child = get_page(table->pager, *internal_node_child(left_child, i));
             *node_parent(child) = left_child_page_num;
@@ -492,7 +507,9 @@ uint32_t internal_node_find_child(void *node, uint32_t key)
 void update_internal_node_key(void *node, uint32_t old_key, uint32_t new_key)
 {
     uint32_t old_child_index = internal_node_find_child(node, old_key);
-    *internal_node_key(node, old_child_index) = new_key;
+    // The rightmost child has no separator.
+    if (old_child_index < *internal_node_num_keys(node))
+        *internal_node_key(node, old_child_index) = new_key;
 }
 
 void internal_node_split_and_insert(Table *table, uint32_t parent_page_num, uint32_t child_page_num);
@@ -516,6 +533,8 @@ void internal_node_insert(Table *table, uint32_t parent_page_num,
         internal_node_split_and_insert(table, parent_page_num, child_page_num);
         return;
     }
+    // Only the final destination knows the parent after a cascading split.
+    *node_parent(child) = parent_page_num;
     uint32_t right_child_page_num = *internal_node_right_child(parent);
     /*
     An internal node with a right child of INVALID_PAGE_NUM is empty
@@ -604,7 +623,7 @@ void internal_node_split_and_insert(Table *table, uint32_t parent_page_num, uint
         initialize_internal_node(new_node);
     }
 
-    uint32_t *old_num_keys = internal_node_num_keys(old_node);
+    PageWord *old_num_keys = internal_node_num_keys(old_node);
 
     uint32_t cur_page_num = *internal_node_right_child(old_node);
     void *cur = get_page(table->pager, cur_page_num);
@@ -618,7 +637,7 @@ void internal_node_split_and_insert(Table *table, uint32_t parent_page_num, uint
     /*
     For each key until you get to the middle key, move the key and the child to the new node
     */
-    for (int i = INTERNAL_NODE_MAX_CELLS - 1; i > INTERNAL_NODE_MAX_CELLS / 2; i--)
+    for (uint32_t i = INTERNAL_NODE_MAX_CELLS - 1; i > INTERNAL_NODE_MAX_CELLS / 2; i--)
     {
         cur_page_num = *internal_node_child(old_node, i);
         cur = get_page(table->pager, cur_page_num);
@@ -645,14 +664,12 @@ void internal_node_split_and_insert(Table *table, uint32_t parent_page_num, uint
     uint32_t destination_page_num = child_max < max_after_split ? old_page_num : new_page_num;
 
     internal_node_insert(table, destination_page_num, child_page_num);
-    *node_parent(child) = destination_page_num;
 
     update_internal_node_key(parent, old_max, get_node_max_key(table->pager, old_node));
 
     if (!splitting_root)
     {
         internal_node_insert(table, *node_parent(old_node), new_page_num);
-        *node_parent(new_node) = *node_parent(old_node);
     }
 }
 
@@ -677,7 +694,7 @@ void leaf_node_split_and_insert(Cursor *cursor, uint32_t key, Row *value)
     evenly between old (left) and new (right) nodes.
     Starting from the right, move each key to correct position.
     */
-    for (int32_t i = LEAF_NODE_MAX_CELLS; i >= 0; i--)
+    for (uint32_t i = LEAF_NODE_MAX_CELLS + 1; i-- > 0;)
     {
         void *destination_node;
         if (i >= LEAF_NODE_LEFT_SPLIT_COUNT)
@@ -693,7 +710,6 @@ void leaf_node_split_and_insert(Cursor *cursor, uint32_t key, Row *value)
 
         if (i == cursor->cell_num)
         {
-            serialize_row(value, destination);
             serialize_row(value, leaf_node_value(destination_node, index_within_node));
             *leaf_node_key(destination_node, index_within_node) = key;
         }
@@ -701,7 +717,7 @@ void leaf_node_split_and_insert(Cursor *cursor, uint32_t key, Row *value)
         {
             memcpy(destination, leaf_node_cell(old_node, i - 1), LEAF_NODE_CELL_SIZE);
         }
-        else
+        else if (destination_node != old_node)
         {
             memcpy(destination, leaf_node_cell(old_node, i), LEAF_NODE_CELL_SIZE);
         }
@@ -739,6 +755,8 @@ Cursor *internal_node_find(Table *table, uint32_t page_num, uint32_t key)
     case NODE_INTERNAL:
         return internal_node_find(table, child_num, key);
     }
+    fprintf(stderr, "Invalid child page type\n");
+    exit(EXIT_FAILURE);
 }
 
 /*
@@ -801,58 +819,23 @@ void cursor_advance(Cursor *cursor)
     }
 }
 
-void pager_flush(Pager *pager, uint32_t page_num)
-{
-    if (pager->pages[page_num] == NULL)
-    {
-        printf("Tried to flush null page\n");
-        exit(EXIT_FAILURE);
-    }
-    off_t offset = lseek(pager->file_descriptor, page_num * PAGE_SIZE, SEEK_SET);
-
-    if (offset == -1)
-    {
-        printf("Error seeking: %d\n", errno);
-        exit(EXIT_FAILURE);
-    }
-    ssize_t bytes_written = write(pager->file_descriptor, pager->pages[page_num], PAGE_SIZE);
-    if (bytes_written == -1)
-    {
-        printf("Error writing: %d\n", errno);
-        exit(EXIT_FAILURE);
-    }
-}
-
 void db_close(Table *table)
 {
     Pager *pager = table->pager;
-
-    for (uint32_t i = 0; i < pager->num_pages; i++)
+    for (uint32_t i = 0; i < pager->capacity; i++)
     {
-        if (pager->pages[i] == NULL)
+        if (pager->pages[i])
         {
-            continue;
+            page_io(pager, i, true);
+            free(pager->pages[i]);
         }
-        pager_flush(pager, i);
-        free(pager->pages[i]);
-        pager->pages[i] = NULL;
     }
-
-    int result = close(pager->file_descriptor);
-    if (result == -1)
+    if (close(pager->file_descriptor) < 0)
     {
-        printf("Error closing db file.\n");
+        perror("close");
         exit(EXIT_FAILURE);
     }
-    for (uint32_t i = 0; i < TABLE_MAX_PAGES; i++)
-    {
-        void *page = pager->pages[i];
-        if (page)
-        {
-            free(page);
-            pager->pages[i] = NULL;
-        }
-    }
+    free(pager->pages);
     free(pager);
     free(table);
 }
@@ -956,12 +939,7 @@ void print_tree(Pager *pager, uint32_t page_num, uint32_t indentation_level)
 
 MetaCommandResult do_meta_command(InputBuffer *input_buffer, Table *table)
 {
-    if (strcmp(input_buffer->buffer, ".exit") == 0)
-    {
-        db_close(table);
-        exit(EXIT_SUCCESS);
-    }
-    else if (strcmp(input_buffer->buffer, ".btree") == 0)
+    if (strcmp(input_buffer->buffer, ".btree") == 0)
     {
         printf("Tree:\n");
         print_tree(table->pager, 0, 0);
@@ -982,7 +960,7 @@ MetaCommandResult do_meta_command(InputBuffer *input_buffer, Table *table)
 PrepareResult prepare_insert(InputBuffer *input_buffer, Statement *statement)
 {
     statement->type = STATEMENT_INSERT;
-    char *keyword = strtok(input_buffer->buffer, " ");
+    strtok(input_buffer->buffer, " ");
     char *id_string = strtok(NULL, " ");
     char *username = strtok(NULL, " ");
     char *email = strtok(NULL, " ");
@@ -991,7 +969,11 @@ PrepareResult prepare_insert(InputBuffer *input_buffer, Statement *statement)
     {
         return PREPARE_SYNTAX_ERROR;
     }
-    int id = atoi(id_string);
+    char *end;
+    errno = 0;
+    long id = strtol(id_string, &end, 10);
+    if (*end || errno || id > UINT32_MAX || strtok(NULL, " "))
+        return PREPARE_SYNTAX_ERROR;
     if (id < 0)
     {
         return PREPARE_NEGATIVE_ID;
@@ -1004,7 +986,7 @@ PrepareResult prepare_insert(InputBuffer *input_buffer, Statement *statement)
     {
         return PREPARE_STRING_TOO_LONG;
     }
-    statement->row_to_insert.id = id;
+    statement->row_to_insert = (Row){.id = id};
     strcpy(statement->row_to_insert.username, username);
     strcpy(statement->row_to_insert.email, email);
 
@@ -1013,7 +995,7 @@ PrepareResult prepare_insert(InputBuffer *input_buffer, Statement *statement)
 
 PrepareResult prepare_statement(InputBuffer *input_buffer, Statement *statement)
 {
-    if (strncmp(input_buffer->buffer, "insert", 6) == 0)
+    if (strncmp(input_buffer->buffer, "insert ", 7) == 0)
     {
         return prepare_insert(input_buffer, statement);
     }
@@ -1027,18 +1009,18 @@ PrepareResult prepare_statement(InputBuffer *input_buffer, Statement *statement)
 
 ExecuteResult execute_insert(Statement *statement, Table *table)
 {
-    void *node = get_page(table->pager, table->root_page_num);
-    uint32_t num_cells = (*leaf_node_num_cells(node));
-
     Row *row_to_insert = &(statement->row_to_insert);
     uint32_t key_to_insert = row_to_insert->id;
     Cursor *cursor = table_find(table, key_to_insert);
+    void *node = get_page(table->pager, cursor->page_num);
+    uint32_t num_cells = *leaf_node_num_cells(node);
 
     if (cursor->cell_num < num_cells)
     {
         uint32_t key_at_index = *leaf_node_key(node, cursor->cell_num);
         if (key_at_index == key_to_insert)
         {
+            free(cursor);
             return EXECUTE_DUPLICATE_KEY;
         }
     }
@@ -1047,7 +1029,7 @@ ExecuteResult execute_insert(Statement *statement, Table *table)
     return EXECUTE_SUCCESS;
 }
 
-ExecuteResult execute_select(Statement *statement, Table *table)
+ExecuteResult execute_select(Table *table)
 {
     Cursor *cursor = table_start(table);
     Row row;
@@ -1068,8 +1050,9 @@ ExecuteResult execute_statement(Statement *statement, Table *table)
     case (STATEMENT_INSERT):
         return execute_insert(statement, table);
     case (STATEMENT_SELECT):
-        return execute_select(statement, table);
+        return execute_select(table);
     }
+    abort();
 }
 
 InputBuffer *new_input_buffer()
@@ -1086,17 +1069,12 @@ void print_prompt()
     printf("db > ");
 }
 
-void read_input(InputBuffer *input_buffer)
+bool read_input(InputBuffer *input_buffer)
 {
-    ssize_t bytes_read = getline(&(input_buffer->buffer), &(input_buffer->buffer_length), stdin);
-    if (bytes_read <= 0)
-    {
-        printf("Error reading input\n");
-        exit(EXIT_FAILURE);
-    }
-    // 移除换行符
-    input_buffer->input_length = bytes_read - 1;
-    input_buffer->buffer[bytes_read - 1] = 0;
+    ssize_t size = getline(&input_buffer->buffer, &input_buffer->buffer_length, stdin);
+    if (size < 0) return false;
+    input_buffer->buffer[strcspn(input_buffer->buffer, "\r\n")] = 0;
+    return true;
 }
 
 void close_input_buffer(InputBuffer *input_buffer)
@@ -1118,7 +1096,12 @@ int main(int argc, char *argv[])
     while (true)
     {
         print_prompt();
-        read_input(input_buffer);
+        if (!read_input(input_buffer) || !strcmp(input_buffer->buffer, ".exit"))
+        {
+            close_input_buffer(input_buffer);
+            db_close(table);
+            return ferror(stdin) ? EXIT_FAILURE : EXIT_SUCCESS;
+        }
         if (input_buffer->buffer[0] == '.')
         {
             switch (do_meta_command(input_buffer, table))
