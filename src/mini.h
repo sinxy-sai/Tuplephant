@@ -1,0 +1,151 @@
+#ifndef MINI_H
+#define MINI_H
+#include <setjmp.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/types.h>
+
+#define PAGE_BYTES 4096
+#define CACHE_SIZE 64
+#define NAME_LEN 32
+#define MAX_COLS 24
+#define MAX_TABLES 96
+#define MAX_FIELDS 96
+
+typedef enum { NIL, INTEGER, TEXT, BOOLEAN } Type;
+typedef struct {
+    Type type;
+    int64_t number;
+    const char *text;
+} Value;
+
+typedef struct {
+    char name[NAME_LEN];
+    uint16_t width;
+    uint8_t type, required, unique, ref_col;
+    uint32_t ref_table;
+    char index[NAME_LEN];
+} Column;
+
+typedef struct {
+    char name[NAME_LEN];
+    uint32_t first, last, count, primary;
+    Column cols[MAX_COLS];
+    uint32_t indexes[MAX_COLS];
+} Schema;
+
+typedef struct {
+    uint32_t count, free_head;
+    uint32_t tables[MAX_TABLES];
+} Catalog;
+
+typedef struct {
+    uint16_t offset, size;
+} Slot;
+typedef struct {
+    uint32_t next;
+    uint16_t count, end;
+} HeapHeader;
+
+typedef struct {
+    uint32_t page;
+    uint16_t slot;
+} Tid;
+#define LEAVES (PAGE_BYTES / sizeof(uint32_t) - 1)
+#define ENTRIES (PAGE_BYTES / sizeof(Tid))
+typedef struct {
+    uint32_t count, leaves[LEAVES];
+} Directory;
+
+typedef union {
+    Directory directory;
+    Tid entries[ENTRIES];
+    Catalog catalog;
+    Schema schema;
+    HeapHeader heap;
+    unsigned char bytes[PAGE_BYTES];
+} Page;
+_Static_assert(sizeof(Page) == PAGE_BYTES && sizeof(Column) == 76, "unexpected page layout");
+
+typedef struct {
+    off_t offset;
+    Page *dirty;
+} Mapping;
+typedef struct {
+    int fd;
+    off_t revision;
+    uint32_t count, committed, capacity;
+    Mapping *map;
+    struct {
+        off_t offset;
+        Page data;
+    } cache[CACHE_SIZE];
+} Store;
+
+typedef struct Arena Arena;
+typedef struct DB DB;
+typedef struct {
+    void *context;
+    void (*columns)(void *, int, const char **, Type *);
+    void (*row)(void *, int, const Value *);
+} Output;
+
+struct DB {
+    Store store;
+    bool transaction, failed, locked;
+    Arena *arena;
+    size_t temporary;
+    jmp_buf recover;
+    char error[256], tag[64];
+    Output output;
+};
+
+_Noreturn void fail(DB *db, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+void *reserve(DB *db, size_t bytes);
+void release_all(DB *db);
+void open_store(DB *db, const char *path);
+void refresh(DB *db);
+void discard(DB *db);
+void commit(DB *db);
+void close_store(DB *db);
+// A read pointer is borrowed until the next page access. Dirty pages are
+// private to the transaction and stay pinned until commit or rollback.
+const Page *read_page(DB *db, uint32_t id);
+Page *edit_page(DB *db, uint32_t id);
+uint32_t new_page(DB *db);
+void recycle_page(DB *db, uint32_t id);
+
+typedef struct {
+    uint32_t id;
+    Schema schema;
+} Table;
+typedef struct {
+    Table *table;
+    Tid next;
+    uint32_t visited;
+} Scan;
+
+Table lookup(DB *db, const char *name);
+Table table_at(DB *db, uint32_t id);
+int field(DB *db, const Schema *schema, const char *name);
+void create_table(DB *db, Schema *s);
+void drop_table(DB *db, Table table);
+void fetch_row(DB *db, Table *t, Tid tid, Value *out);
+void rebuild_indexes(DB *db, Table *t);
+void release_index(DB *db, uint32_t root);
+void define_index(DB *db, const char *name, Table *table, int column);
+void index_fetch(DB *db, Table *t, uint32_t root, unsigned n, Value *row);
+void check_constraints(DB *db, Table table);
+bool scan_next(DB *db, Scan *scan, Value *values, Tid *tid);
+void insert_row(DB *db, Table *table, Value *values);
+void remove_row(DB *db, Tid tid);
+unsigned hash_value(unsigned hash, Value v);
+int compare(Value a, Value b);
+bool sql(DB *db, const char *source);
+int export_legacy(const char *path);
+int backup(const char *source, const char *target);
+int serve(const char *path, const char *dir);
+int legacy_main(const char *filename, char *first_line);
+char *statement_end(char *line);
+#endif
