@@ -1,6 +1,6 @@
 #ifndef PARSER_H
 #define PARSER_H
-#include "mini.h"
+#include "tuplephant.h"
 typedef enum { END, WORD, NUMBER, STRING, SYMBOL } Token;
 typedef struct {
     DB *db;

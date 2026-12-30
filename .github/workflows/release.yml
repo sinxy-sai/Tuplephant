@@ -97,10 +97,11 @@ jobs:
 
       - name: Package source archive
         run: |
-          archive="../miniDB-${GITHUB_REF_NAME}.tar.gz"
+          archive="../Tuplephant-${GITHUB_REF_NAME}.tar.gz"
           tar \
             --exclude='./.git' \
             --exclude='./vendor' \
+            --exclude='./tuplephant' \
             --exclude='./db' \
             --exclude='*.db' \
             -czf "$archive" .
@@ -119,6 +120,6 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --notes-file /tmp/release-notes.md \
-            --title "miniDB $GITHUB_REF_NAME" \
+            --title "Tuplephant $GITHUB_REF_NAME" \
             "${release_args[@]}" \
             "$ARCHIVE"

@@ -13,14 +13,14 @@ module SqlHelper
   end
 
   def execute(text, error: nil)
-    out, err, status = Open3.capture3('./db', '--sql', @file, stdin_data: text)
+    out, err, status = Open3.capture3('./tuplephant', '--sql', @file, stdin_data: text)
     expect(status.success?).to eq(error.nil?), [out, err].join("\n")
     expect(err).to(error ? include(error) : eq(''))
     out.lines(chomp: true)
   end
 
   def session
-    Open3.popen2e('./db', '--sql', @file) do |input, output, process|
+    Open3.popen2e('./tuplephant', '--sql', @file) do |input, output, process|
       Timeout.timeout(5) { yield input, output, process }
     ensure
       input.close unless input.closed?

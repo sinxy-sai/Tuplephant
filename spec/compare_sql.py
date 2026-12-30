@@ -1,4 +1,4 @@
-"""Check miniDB SELECT results against the common subset of SQLite SQL."""
+"""Check Tuplephant SELECT results against the common subset of SQLite SQL."""
 
 from pathlib import Path
 import random
@@ -49,7 +49,7 @@ def main():
     reference = sqlite3.connect(":memory:")
     reference.executescript(setup)
     with tempfile.TemporaryDirectory() as directory:
-        command = ["./db", "--sql", str(Path(directory) / "test.db")]
+        command = ["./tuplephant", "--sql", str(Path(directory) / "test.db")]
         subprocess.run(command, text=True, input=setup, check=True, stdout=subprocess.DEVNULL)
         result = subprocess.run(
             command, text=True, input=";\n".join(statements) + ";\n",
@@ -57,7 +57,7 @@ def main():
         )
     lines = iter(result.stdout.splitlines())
     for i, query in enumerate(statements):
-        # SQLite sorts NULL first by default, miniDB follows PostgreSQL.
+        # SQLite sorts NULL first by default, Tuplephant follows PostgreSQL.
         sql = query.replace("ORDER BY a", "ORDER BY a NULLS LAST")
         sql = sql.replace("ORDER BY b", "ORDER BY b NULLS LAST")
         expected = [

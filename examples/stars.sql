@@ -1,4 +1,4 @@
--- Run against an empty file with ./db --sql stars.db < examples/stars.sql
+-- Run against an empty file with ./tuplephant --sql stars.db < examples/stars.sql
 BEGIN;
 CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE repos (id INT PRIMARY KEY, name TEXT UNIQUE);
@@ -8,7 +8,7 @@ CREATE TABLE stars (
     PRIMARY KEY (user_id, repo_id)
 );
 INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Cam');
-INSERT INTO repos VALUES (10, 'mini-database'), (20, 'mini-shell');
+INSERT INTO repos VALUES (10, 'Tuplephant'), (20, 'mini-shell');
 INSERT INTO stars VALUES (1, 10), (1, 20), (2, 10);
 CREATE INDEX stars_by_user ON stars(user_id);
 COMMIT;

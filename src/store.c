@@ -1,4 +1,4 @@
-#include "mini.h"
+#include "tuplephant.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -240,7 +240,7 @@ void refresh(DB *db) {
         Header header;
         io(db, db->store.fd, false, pos, &header, sizeof header);
         if (header.magic != FRAME_MAGIC || !header.count || header.count != ~header.inverse)
-            fail(db, "invalid miniDB transaction header");
+            fail(db, "invalid Tuplephant transaction header");
         pos += sizeof header;
         off_t length = (off_t)header.count * sizeof(Record) + sizeof(uint32_t);
         if (length > end - pos)

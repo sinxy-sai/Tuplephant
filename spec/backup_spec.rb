@@ -12,7 +12,7 @@ describe 'compact backup' do
       input.puts 'BEGIN; DELETE FROM t;'
       expect(output.gets).to eq("BEGIN\n")
       expect(output.gets).to eq("DELETE 2\n")
-      _, error, status = Open3.capture3('./db', '--backup', @file, dest)
+      _, error, status = Open3.capture3('./tuplephant', '--backup', @file, dest)
       expect(status).to be_success, error
       expect(File.size(dest)).to be < File.size(@file)
       input.puts 'COMMIT;'
@@ -30,13 +30,13 @@ describe 'compact backup' do
     execute('CREATE TABLE t(x INT);')
     dest = @file + '.backup'
     File.write(dest, 'keep')
-    _, _, status = Open3.capture3('./db', '--backup', @file, dest)
+    _, _, status = Open3.capture3('./tuplephant', '--backup', @file, dest)
     expect(status).not_to be_success
     expect(File.read(dest)).to eq('keep')
     bytes = File.binread(@file)
     bytes.setbyte(98, bytes.getbyte(98) ^ 1)
     File.binwrite(@file, bytes)
-    _, error, status = Open3.capture3('./db', '--backup', @file, dest + '.other')
+    _, error, status = Open3.capture3('./tuplephant', '--backup', @file, dest + '.other')
     expect(status).not_to be_success
     expect(error).to include('checksum')
     expect(Dir.children(File.dirname(@file)).sort).to eq(%w[sql.db sql.db.backup])

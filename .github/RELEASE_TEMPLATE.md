@@ -1,4 +1,4 @@
-# miniDB {{VERSION}}
+# Tuplephant {{VERSION}}
 
 > **Status:** {{RELEASE_STATUS}}
 
@@ -10,7 +10,7 @@ This release was created automatically from the tagged source after the required
 
 ## Verification
 
-- `make db`
+- `make tuplephant`
 - `make test` — passed in GitHub Actions
 
 ## Known limitations
