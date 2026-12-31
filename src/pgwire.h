@@ -3,6 +3,8 @@
 #include "transport.h"
 #include "tuplephant.h"
 char *packet(Wire *wire, size_t *size);
+bool prepare_scram(const char *writer, const char *reader);
+bool scram_login(Wire *wire, FILE *out, const char *user);
 unsigned pg_type(Type type);
 bool binary_value(Value *v, unsigned oid, const char *bytes, unsigned len);
 typedef struct Protocol Protocol;

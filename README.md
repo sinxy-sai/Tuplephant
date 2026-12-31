@@ -88,7 +88,7 @@ ROLLBACK;
 | 查询 | 内连接、左连接、去重、分组、`COUNT`、`AVG`、`SUM`、`MIN`、`MAX`、多列排序和分页 |
 | 执行计划 | 增量 B+ 树、复合唯一索引、嵌套循环、哈希连接、单表外部排序、`ANALYZE` 和 `EXPLAIN ANALYZE` |
 | 事务 | 自动提交、MVCC 行版本链、读已提交、可重复读、串行化、行锁与死锁检测、写冲突检测、嵌套保存点、日志恢复和检查点 |
-| 客户端 | 私有 Unix 套接字、强制 TLS 的本机 TCP、可选双向证书校验、读写角色、PostgreSQL v3 简单查询与扩展查询、二进制绑定、分批取行、查询取消、COPY 批量传输 |
+| 客户端 | 私有 Unix 套接字、强制 TLS 的本机 TCP、可选双向证书校验、SCRAM-SHA-256 与通道绑定、读写角色、PostgreSQL v3 简单查询与扩展查询、二进制绑定、分批取行、查询取消、COPY 批量传输 |
 | 运维 | 表与索引目录、会话统计、只读完整性检查、在线备份和 CSV 导入导出 |
 
 每个文件最多 96 张表，每张表最多 24 列，单条记录须放入一个 4 KiB 页。写事务可能因其他会话提交而需要重试。单条语句的临时内存上限为 128 MiB，事务脏页另计。分组、复杂排序和大批写入仍受内存限制。参见[存储与并发设计](docs/storage.md)。
@@ -123,14 +123,14 @@ ROLLBACK;
 编译需要 C 工具链和 OpenSSL 1.1.1 或更新的开发库。测试使用 Ruby、RSpec 和 Python 3，在 Ubuntu 上可以这样运行。
 
 ```sh
-sudo apt-get install ruby-full ruby-dev ruby-bundler python3 libpq5 libssl-dev openssl
+sudo apt-get install ruby-full ruby-dev ruby-bundler python3 libpq5 postgresql-client libssl-dev openssl
 bundle config set --local path vendor/bundle
 bundle install
 make check
 make sanitize
 ```
 
-`make check` 运行 RSpec、400 条 SQLite 对照查询和一个包含 32,000 行的混合写入与恢复测试。系统装有 `libpq.so.5` 时还会用真实客户端验证预处理语句和读写权限。单独运行 `make test-libpq` 可强制执行该检查。协议测试需要本地 Unix 套接字和回环网络。
+`make check` 运行 RSpec、400 条 SQLite 对照查询和一个包含 32,000 行的混合写入与恢复测试。系统装有 `libpq.so.5` 时还会用 libpq 13 或以上版本验证 TLS 通道绑定、角色权限、取消、预处理和 COPY。安装了 psql 时会额外运行客户端导出测试。单独运行 `make test-libpq` 可强制执行该检查。协议测试需要本地 Unix 套接字和回环网络。
 
 `make sanitize` 在 AddressSanitizer 和 UndefinedBehaviorSanitizer 下重跑检查。`make bench` 测量每次重新打开文件后的读写耗时和文件增长量。5 万行主键表中更新一个非键整数的基线从 v0.2 的 422,316 字节降至 4,116 字节。该数字衡量单次提交追加的数据量，不能直接推算吞吐量。
 
