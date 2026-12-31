@@ -77,6 +77,7 @@ typedef struct {
     Tid high;
     uint32_t child, rows;
 } Branch;
+#define TREE_MAGIC 0x42545033u
 #define FANOUT 240
 typedef struct {
     uint32_t count, magic, level, used;
@@ -199,6 +200,7 @@ unsigned hash_value(unsigned hash, Value v);
 int compare(Value a, Value b);
 bool sql(DB *db, const char *source);
 int export_legacy(const char *path);
+int verify(const char *path);
 int checkpoint(const char *path);
 int backup(const char *source, const char *target);
 int listen_tcp(const char *path, const char *port);

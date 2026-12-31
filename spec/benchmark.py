@@ -29,6 +29,8 @@ def measure(size):
         row, read, _ = run("SELECT balance FROM accounts WHERE id=0;")
         if changed != "UPDATE 1\n" or row.splitlines() != ["balance", "101", "SELECT 1"]:
             raise AssertionError((changed, row))
+        if delta != 4116:
+            raise AssertionError(f"expected one changed heap page, got {delta} bytes")
         print(f"{size},{load:.2f},{update:.2f},{read:.2f},{delta}")
 
 

@@ -25,4 +25,12 @@ describe 'statistics and physical operators' do
     expected = (11..4500).sort_by { |i| ["s#{i%11}",-i] }[1999,300]
     expect(execute(sql)[1...-1]).to eq(expected.map { |i| "#{i} | s#{i%11}" })
   end
+
+  it 'treats both representations of floating point zero as the same key' do
+    execute('CREATE TABLE a(k REAL); CREATE TABLE b(k REAL);
+      INSERT INTO a VALUES (-0.0),(0.0),(1.5),(2.5);
+      INSERT INTO b VALUES (0.0),(1.5),(3.0),(NULL); ANALYZE a; ANALYZE b;')
+    expect(execute('SELECT COUNT(*) FROM a JOIN b ON a.k=b.k;')).to include('3')
+    expect(execute('SELECT DISTINCT k FROM a;')).to include('SELECT 3')
+  end
 end

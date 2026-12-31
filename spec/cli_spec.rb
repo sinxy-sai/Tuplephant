@@ -11,6 +11,13 @@ describe 'Tuplephant CLI' do
     expect(out).to include('--sql', '--serve', '--backup', '--export-legacy')
   end
 
+  it 'reports the same version as the build without opening a file' do
+    version = File.read('src/version.h')[/"(.+)"/,1]
+    out, err, status = Open3.capture3('./tuplephant','--version')
+    expect(status).to be_success, err
+    expect(out.chomp).to eq("Tuplephant #{version}")
+  end
+
   it 'lets scripts continue to read and write the same file through ./db' do
     execute('CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);')
     out, err, status = Open3.capture3('./db', '--sql', @file,
