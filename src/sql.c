@@ -354,8 +354,10 @@ static void modify(Parser *p, bool update) {
                 c->values[i] = set[i] ? evaluate(db, set[i], row) : row[i];
         count++;
     }
-    if (count)
-        recheck_locks(db, false);
+    const off_t *latest = count ? recheck_locks(db, false) : NULL;
+    if (latest)
+        for (Change *c = head; c; c = c->next)
+            validate_target(db, latest, c->tid);
     for (Change *c = head; c; c = c->next) {
         if (inplace && overwrite_row(db, t, c->tid, c->values, c->version)) {
             c->tid.page = 0;

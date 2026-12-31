@@ -154,7 +154,9 @@ bool row_lock(DB *db, Tid tid, LockMode mode, WaitPolicy policy);
 void unlock_to(DB *db, unsigned depth);
 unsigned saved_locks(DB *db);
 void checkpoint_guard(DB *db);
-void recheck_locks(DB *db, bool locking_read);
+const off_t *recheck_locks(DB *db, bool locking_read);
+void validate_target(DB *db, const off_t *latest, Tid tid);
+const Page *read_image(DB *db, off_t offset);
 const char *sqlstate(const DB *db);
 
 struct DB {

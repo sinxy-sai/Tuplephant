@@ -58,6 +58,38 @@ describe 'tuple versions' do
     verify
   end
 
+  it 'validates only locked rows at repeatable read and keeps the old snapshot' do
+    session do |i, o, _|
+      i.puts 'BEGIN ISOLATION LEVEL REPEATABLE READ;'
+      expect(o.gets.chomp).to eq('BEGIN')
+      execute("UPDATE t SET v='moved to another length' WHERE id=2; INSERT INTO t VALUES (4,'d','four');")
+      i.puts 'SELECT v FROM t WHERE id=1 FOR UPDATE;'
+      expect(3.times.map { o.gets.chomp }).to eq(['v','one','SELECT 1'])
+      i.puts 'SELECT v FROM t ORDER BY id;'
+      expect(5.times.map { o.gets.chomp }).to eq(['v','one','two','three','SELECT 3'])
+      i.puts "UPDATE t SET v='changed' WHERE id=1; SAVEPOINT a;"
+      expect(2.times.map { o.gets.chomp }).to eq(['UPDATE 1','SAVEPOINT'])
+      i.puts 'SELECT id FROM t WHERE id=2 FOR SHARE;'
+      expect(o.gets).to include('serialization conflict')
+      i.puts 'ROLLBACK TO a; SELECT v FROM t WHERE id=1 FOR UPDATE; COMMIT;'
+      expect(5.times.map { o.gets.chomp }).to eq(['ROLLBACK','v','changed','SELECT 1','COMMIT'])
+    end
+    expect(execute('SELECT v FROM t ORDER BY id;')).to eq(
+      ['v','changed','moved to another length','three','four','SELECT 4'])
+    verify
+  end
+
+  it 'rejects a deleted row whose key and physical slot were reused before locking' do
+    session do |i, o, _|
+      i.puts 'BEGIN ISOLATION LEVEL REPEATABLE READ;'
+      expect(o.gets.chomp).to eq('BEGIN')
+      execute("DELETE FROM t WHERE id=2; INSERT INTO t VALUES(2,'b','two');")
+      i.puts 'SELECT id FROM t WHERE id=2 FOR NO KEY UPDATE;'
+      expect(o.gets).to include('serialization conflict')
+    end
+    verify
+  end
+
   it 'validates unique keys again at publication' do
     session do |i,o,_|
       i.puts "BEGIN ISOLATION LEVEL REPEATABLE READ; INSERT INTO t VALUES (4,'e','local');"
