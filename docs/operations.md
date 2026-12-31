@@ -125,10 +125,14 @@ echo "$TUPLEPHANT_TLS_CERT"
 在另一终端将 PGSSLROOTCERT 设为上面输出的证书路径，然后连接。
 
 ```sh
-PGSSLMODE=verify-full PGSSLROOTCERT=/path/to/server.crt psql -X -h 127.0.0.1 -p 55432 -U reader -W -d tuplephant -c 'SELECT COUNT(*) FROM stars;'
+PGSSLMODE=verify-full PGCHANNELBINDING=require PGSSLROOTCERT=/path/to/server.crt psql -X -h 127.0.0.1 -p 55432 -U reader -W -d tuplephant -c 'SELECT COUNT(*) FROM stars;'
 ```
 
-启用 writer 时以相同方式设置 `TUPLEPHANT_WRITER_PASSWORD`。服务器仅在 TLS 建立后才请求 PostgreSQL 口令消息。客户端应启用 verify-full 同时验证证书和主机名。请使用专属口令，仅限可信本机环境，不要转发端口。数据库文件本身的权限仍需由操作系统管理。
+启用 writer 时以相同方式设置 `TUPLEPHANT_WRITER_PASSWORD`。TCP 默认使用 `SCRAM-SHA-256`，同时提供带 TLS 通道绑定的 `SCRAM-SHA-256-PLUS`。监听进程启动时为每个角色生成随机盐，使用 OpenSSL 的 PBKDF2-HMAC-SHA256 和 16,384 次迭代生成验证信息。客户端和服务端交换证明，口令本身不会通过 SCRAM 传输。建议使用随机生成的 ASCII 专属口令。目前按原始字节处理口令，未实现 Unicode SASLprep 规范化。
+
+上面的示例使用 libpq 13 或更新版本。`verify-full` 校验服务器证书和主机名，`PGCHANNELBINDING=require` 要求把认证绑定到当前服务器证书。旧客户端如需 PostgreSQL 传统口令消息，可以显式设置服务端 `TUPLEPHANT_AUTH=password` 并重启。此模式仍然强制 TLS，但服务器会在加密通道内收到完整口令，客户端不能要求通道绑定。服务不会在 SCRAM 失败后自动切换模式。
+
+请仅在可信本机环境使用，不要转发端口。数据库文件本身的权限仍需由操作系统管理。
 
 ## PostgreSQL v3 扩展查询
 

@@ -75,6 +75,9 @@ if __name__ == "__main__":
         os.chmod(key, 0o644)
         invalid()
         os.chmod(key, 0o600)
+        env["TUPLEPHANT_AUTH"] = "invalid"
+        invalid()
+        del env["TUPLEPHANT_AUTH"]
         ctx = ssl.create_default_context(cafile=cert)
         with server(directory, env) as port:
             with socket.create_connection(("127.0.0.1", port), 3) as conn:

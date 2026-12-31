@@ -3,6 +3,8 @@
 import ctypes as c
 import os
 import secrets
+import shutil
+import subprocess
 import struct
 import time
 import tempfile
@@ -97,14 +99,34 @@ def test_copy(w, r):
     assert download(b"COPY bulk TO STDOUT") == expected
 
 
-def test(port, passwords, root):
-    def login(user, password):
+def test(port, passwords, root, legacy=False):
+    def login(user, password, mode="require", extra=""):
         return connect(f"host=127.0.0.1 port={port} user={user} password={password} "
-                       f"dbname=tuplephant connect_timeout=4 sslmode=verify-full sslrootcert={root}".encode())
+                       f"dbname=tuplephant connect_timeout=4 sslmode=verify-full sslrootcert={root} "
+                       f"channel_binding={mode} {extra}".encode())
 
-    bad = login("reader", "wrong")
-    assert status(bad) != 0 and b"authentication failed" in error(bad), error(bad)
-    finish(bad)
+    for user, password in (("reader", "wrong"), ("disabled", passwords["reader"])):
+        bad = login(user, password, "disable")
+        assert status(bad) != 0 and b"authentication failed" in error(bad), error(bad)
+        finish(bad)
+    normal = login("reader", passwords["reader"], "disable")
+    try:
+        assert status(normal) == 0, error(normal)
+        check(normal, execute(normal, b"SELECT current_user"), 2, b"reader")
+    finally:
+        finish(normal)
+    if legacy:
+        refused = login("reader", passwords["reader"])
+        assert status(refused) != 0, "channel binding must not accept password authentication"
+        finish(refused)
+        return
+    if api("PQlibVersion", integer)() >= 170000:
+        direct = login("writer", passwords["writer"], extra="sslnegotiation=direct")
+        try:
+            assert status(direct) == 0, error(direct)
+            check(direct, execute(direct, b"SELECT current_user"), 2, b"writer")
+        finally:
+            finish(direct)
     w, r = (login(role, key) for role, key in passwords.items())
     try:
         assert api("PQsslInUse",integer,ptr)(w)==1
@@ -188,4 +210,17 @@ if __name__ == "__main__":
         env.update(TUPLEPHANT_TLS_CERT=root,TUPLEPHANT_TLS_KEY=key)
         with server(directory, env) as port:
             test(port, passwords, root)
-        print("libpq verify-full TLS, COPY, prepared queries and read-only roles passed")
+            if shutil.which("psql"):
+                client_env = dict(os.environ, PGPASSWORD=passwords["reader"],
+                                  PGSSLMODE="verify-full", PGSSLROOTCERT=root,
+                                  PGCHANNELBINDING="require")
+                result = subprocess.run(["psql", "-XAtw", "-p", str(port), "-h", "127.0.0.1",
+                                         "-U", "reader", "-d", "tuplephant", "-v", "ON_ERROR_STOP=1",
+                                         "-c", r"\copy t TO STDOUT WITH (FORMAT CSV, HEADER true)"],
+                                        env=client_env, capture_output=True, timeout=5, check=True)
+                assert result.stdout.startswith(b'id,v\n1,"It'), result.stdout
+                print("psql COPY over verified TLS passed")
+        env["TUPLEPHANT_AUTH"] = "password"
+        with server(directory, env) as port:
+            test(port, passwords, root, legacy=True)
+        print("libpq verify-full TLS, SCRAM, channel binding, COPY, prepared queries and roles passed")

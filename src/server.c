@@ -93,6 +93,9 @@ static bool startup_options(DB *db, char *data, size_t len) {
 static bool authenticate(DB *db, Wire *wire, FILE *out) {
     const char *user = db->username;
     db->readonly = !strcmp(user, "reader");
+    const char *auth = getenv("TUPLEPHANT_AUTH");
+    if (!auth || strcmp(auth, "password"))
+        return scram_login(wire, out, user);
     const char *password = db->readonly                      ? getenv("TUPLEPHANT_READER_PASSWORD")
                            : user && !strcmp(user, "writer") ? getenv("TUPLEPHANT_WRITER_PASSWORD")
                                                              : NULL;
@@ -473,6 +476,18 @@ int listen_tcp(const char *path, const char *port) {
     if (*end || n < 0 || n > 65535 || (!writer && !reader) || (writer && strlen(writer) < 16) ||
         (reader && strlen(reader) < 16) || (reader && writer && !strcmp(reader, writer))) {
         fprintf(stderr, "Use a valid port and distinct role passwords of at least 16 bytes\n");
+        return 1;
+    }
+    const char *auth = getenv("TUPLEPHANT_AUTH");
+    if (!auth || !strcmp(auth, "scram-sha-256")) {
+        if (!prepare_scram(writer, reader)) {
+            fprintf(stderr, "Cannot initialize SCRAM authentication\n");
+            return 1;
+        }
+        unsetenv("TUPLEPHANT_WRITER_PASSWORD");
+        unsetenv("TUPLEPHANT_READER_PASSWORD");
+    } else if (strcmp(auth, "password")) {
+        fprintf(stderr, "Use scram-sha-256 or password for TUPLEPHANT_AUTH\n");
         return 1;
     }
     SSL_CTX *ctx = tls_context();
