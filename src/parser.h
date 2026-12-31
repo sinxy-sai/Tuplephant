@@ -50,6 +50,7 @@ typedef struct Expr {
     Type type;
     struct Expr *left, *right, *extra, *next;
     Type element;
+    bool parameter;
 } Expr;
 void advance(Parser *p);
 bool take(Parser *p, const char *s);
@@ -58,6 +59,7 @@ void finish(Parser *p);
 const char *identifier(Parser *p);
 int64_t positive(Parser *p);
 Expr *expression(Parser *p, int precedence);
+void parameter_type(DB *db, Expr *e, Type type);
 Type bind_expr(DB *db, Scope *scope, Expr *e);
 void predicate(DB *db, Scope *scope, Expr *e);
 Value evaluate(DB *db, Expr *e, const Value *row);

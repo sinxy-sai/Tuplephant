@@ -13,6 +13,7 @@
 #define MAX_COLS 24
 #define MAX_TABLES 96
 #define MAX_FIELDS 96
+#define MAX_PARAMS 64
 
 typedef enum { NIL, INTEGER, TEXT, BOOLEAN, REAL } Type;
 typedef struct {
@@ -127,7 +128,10 @@ void merge_rows(DB *db, Mapping *map, const Page *old, Page *latest);
 struct DB {
     Savepoint *marks;
     size_t saved_bytes;
-    bool row_merge;
+    bool row_merge, readonly;
+    unsigned nparams;
+    Value params[MAX_PARAMS];
+    Type param_types[MAX_PARAMS];
     uint32_t write_table;
     Store store;
     bool transaction, failed, locked;
@@ -194,6 +198,7 @@ bool sql(DB *db, const char *source);
 int export_legacy(const char *path);
 int checkpoint(const char *path);
 int backup(const char *source, const char *target);
+int listen_tcp(const char *path, const char *port);
 int serve(const char *path, const char *dir);
 int legacy_main(const char *filename, char *first_line);
 char *statement_end(char *line);

@@ -13,12 +13,13 @@ static void usage(FILE *out, const char *program) {
             "Tuplephant — a single-node relational database\n\n"
             "Usage:\n"
             "  %s --sql DATABASE            Run SQL interactively or from stdin\n"
+            "  %s --listen DATABASE PORT    Listen on authenticated loopback TCP\n"
             "  %s --serve DATABASE DIR      Listen on a private Unix socket\n"
             "  %s --checkpoint DATABASE     Compact the committed log in place\n"
             "  %s --backup SOURCE NEW_FILE  Copy a committed snapshot\n"
             "  %s --export-legacy DATABASE  Write legacy rows to stdout as SQL\n"
             "  %s DATABASE                  Detect SQL or legacy format\n",
-            program, program, program, program, program, program);
+            program, program, program, program, program, program, program);
 }
 
 static void headings(void *ctx, int n, const char **names, Type *types) {
@@ -152,6 +153,8 @@ int main(int argc, char **argv) {
         return checkpoint(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "--backup"))
         return backup(argv[2], argv[3]);
+    if (argc == 4 && !strcmp(argv[1], "--listen"))
+        return listen_tcp(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--serve"))
         return serve(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "--export-legacy"))

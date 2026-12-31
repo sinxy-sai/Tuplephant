@@ -1,5 +1,10 @@
 # Tuplephant 版本记录
 
+## 0.8.0
+
+- `--listen FILE PORT` 仅绑定 IPv4 回环。通过 `TUPLEPHANT_WRITER_PASSWORD` 和 `TUPLEPHANT_READER_PASSWORD` 分别启用 writer 和只读 reader，独立密码至少 16 字节。口令在本机连接中以明文传送，不支持 TLS，请勿转发端口。
+- 扩展查询子集支持 16 条预处理语句、一个绑定执行上下文、最多 64 个文本参数。支持 libpq 的 `PQexecParams`、`PQprepare` 和 `PQexecPrepared` 常用流程。没有二进制格式或分批提取。`make test-libpq` 使用随机密码验证。
+
 ## 0.7.0
 
 - 新增 `ANALYZE 表名` 和 `EXPLAIN ANALYZE SELECT …`。统计信息保存在表模式中。等值查找可根据估计成本选择顺序扫描或索引，已分析的同类型等值连接可使用哈希连接。批量写入后请重新分析。

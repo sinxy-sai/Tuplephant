@@ -256,6 +256,7 @@ static void insert(Parser *p) {
             if (take(p, "default"))
                 continue;
             Expr *e = expression(p, 1);
+            parameter_type(db, e, s->cols[columns[i]].type);
             bind_expr(db, &empty, e);
             row[columns[i]] = evaluate(db, e, NULL);
         }
@@ -292,6 +293,7 @@ static void modify(Parser *p, bool update) {
                 fail(db, "column assigned twice");
             need(p, "=");
             set[j] = expression(p, 1);
+            parameter_type(db, set[j], s->cols[j].type);
             Type type = bind_expr(db, &scope, set[j]);
             if (type && type != s->cols[j].type && !(type == INTEGER && s->cols[j].type == REAL))
                 fail(db, "type mismatch for %s", s->cols[j].name);
@@ -445,9 +447,12 @@ static void execute(Parser *p) {
         strcpy(db->tag, mark ? "SAVEPOINT" : "RELEASE");
         return;
     }
-    if (strcmp(p->token, "update") && strcmp(p->token, "select") && strcmp(p->token, "show") &&
-        strcmp(p->token, "explain"))
-        db->row_merge = false;
+    if (strcmp(p->token, "select") && strcmp(p->token, "show") && strcmp(p->token, "explain")) {
+        if (strcmp(p->token, "update"))
+            db->row_merge = false;
+        if (db->readonly)
+            fail(db, "read-only role");
+    }
     if (take(p, "analyze"))
         analyze_table(p);
     else if (take(p, "alter"))
