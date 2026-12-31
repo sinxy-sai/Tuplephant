@@ -343,21 +343,25 @@ static void modify(Parser *p, bool update) {
         Change *c = reserve(db, sizeof *c + s->count * sizeof(Value));
         row_lock(db, tid, mode, WAIT);
         c->tid = tid;
-        if (update)
-            c->version = next_version(db, tid);
         *tail = c;
         tail = &c->next;
-        if (!update)
-            memcpy(c->values, row, s->count * sizeof(Value));
-        else
-            for (unsigned i = 0; i < s->count; i++)
-                c->values[i] = set[i] ? evaluate(db, set[i], row) : row[i];
+        memcpy(c->values, row, s->count * sizeof(Value));
         count++;
     }
     const off_t *latest = count ? recheck_locks(db, false) : NULL;
     if (latest)
         for (Change *c = head; c; c = c->next)
             validate_target(db, latest, c->tid);
+    // Evaluate assignments only after validation. A waiter can have read
+    // stale values that would raise an error on the discarded attempt.
+    if (update)
+        for (Change *c = head; c; c = c->next) {
+            c->version = next_version(db, c->tid);
+            memcpy(row, c->values, s->count * sizeof(Value));
+            for (unsigned i = 0; i < s->count; i++)
+                if (set[i])
+                    c->values[i] = evaluate(db, set[i], row);
+        }
     for (Change *c = head; c; c = c->next) {
         if (inplace && overwrite_row(db, t, c->tid, c->values, c->version)) {
             c->tid.page = 0;
@@ -647,7 +651,7 @@ bool sql(DB *db, const char *source) {
         if (setjmp(db->recover)) {
             release_all(db);
             if (db->retry && attempt < 16) {
-                unlock_to(db, held);
+                retry_locks(db, held);
                 if (!db->transaction)
                     discard(db);
                 continue;
@@ -661,6 +665,8 @@ bool sql(DB *db, const char *source) {
         execute(&p);
         if (!db->transaction)
             unlock_to(db, 0);
+        else if (attempt)
+            finish_retry(db, held);
         release_all(db);
         return true;
     }

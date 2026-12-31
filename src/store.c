@@ -384,7 +384,7 @@ const off_t *recheck_locks(DB *db, bool locking_read) {
             fail(db, "invalid transaction header");
         changed = (uint64_t)len >= sizeof h + (uint64_t)h.count * sizeof(Record) + 4;
     }
-    if (changed && db->transaction && db->isolation == REPEATABLE_READ) {
+    if (changed && db->transaction && db->isolation != SERIALIZABLE) {
         if (db->ddl || !s->committed)
             fail(db, "serialization conflict, schema changed");
         off_t *latest = reserve(db, s->committed * sizeof *latest);
@@ -392,15 +392,17 @@ const off_t *recheck_locks(DB *db, bool locking_read) {
         lock(db, LOCK_UN);
         if (latest[0]) {
             uint32_t epoch = read_page(db, 0)->catalog.ddl_epoch;
-            if (read_image(db, latest[0])->catalog.ddl_epoch != epoch)
+            if (read_image(db, latest[0])->catalog.ddl_epoch != epoch) {
+                db->retry = db->isolation == READ_COMMITTED;
                 fail(db, "serialization conflict, schema changed");
+            }
         }
         return latest;
     }
     lock(db, LOCK_UN);
     if (!changed)
         return NULL;
-    if (!db->transaction || db->isolation == READ_COMMITTED) {
+    if (!db->transaction) {
         db->retry = true;
         fail(db, "serialization conflict, snapshot advanced");
     }
