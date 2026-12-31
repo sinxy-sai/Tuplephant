@@ -124,22 +124,31 @@ static void columns(void *ctx, int n, const char **names, Type *types) {
         string(out, names[i]);
         number(out, 0);
         short_int(out, 0);
-        number(out, types[i] == INTEGER ? 20 : types[i] == BOOLEAN ? 16 : 25);
-        short_int(out, types[i] == INTEGER ? 8 : types[i] == BOOLEAN ? 1 : UINT16_MAX);
+        number(out, types[i] == REAL      ? 701
+                    : types[i] == INTEGER ? 20
+                    : types[i] == BOOLEAN ? 16
+                                          : 25);
+        short_int(out, types[i] == REAL      ? 8
+                       : types[i] == INTEGER ? 8
+                       : types[i] == BOOLEAN ? 1
+                                             : UINT16_MAX);
         number(out, UINT32_MAX);
         short_int(out, 0);
     }
 }
 static void row(void *ctx, int n, const Value *values) {
     FILE *out = ctx;
-    char numbers[MAX_FIELDS][24];
+    char numbers[MAX_FIELDS][32];
     const char *fields[MAX_FIELDS] = {0};
     uint32_t size = 2 + 4 * n;
     for (int i = 0; i < n; i++) {
         Value v = values[i];
         if (v.type == NIL)
             continue;
-        if (v.type == INTEGER) {
+        if (v.type == REAL) {
+            snprintf(numbers[i], sizeof numbers[i], "%.17g", v.real);
+            fields[i] = numbers[i];
+        } else if (v.type == INTEGER) {
             snprintf(numbers[i], sizeof numbers[i], "%" PRId64, v.number);
             fields[i] = numbers[i];
         } else if (v.type == BOOLEAN)

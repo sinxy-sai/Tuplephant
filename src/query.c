@@ -1,11 +1,12 @@
 #define _GNU_SOURCE
 #include "parser.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define MAX_KEYS 8
 #define GROUP_BUCKETS 1024
-typedef enum { PLAIN, COUNT, SUM, MINIMUM, MAXIMUM } Aggregate;
+typedef enum { PLAIN, COUNT, SUM, AVG, MINIMUM, MAXIMUM } Aggregate;
 typedef struct {
     Expr *expr;
     Aggregate agg;
@@ -27,6 +28,7 @@ typedef struct {
 typedef struct Result {
     struct Result *next;
     Value *group;
+    size_t *counts;
     Value data[]; // projected values, followed by sort keys
 } Result;
 
@@ -55,7 +57,7 @@ static Aggregate aggregate(Parser *p) {
     advance(&look);
     if (!take(&look, "("))
         return PLAIN;
-    const char *functions[] = {"", "count", "sum", "min", "max"};
+    const char *functions[] = {"", "count", "sum", "avg", "min", "max"};
     for (int i = COUNT; i <= MAXIMUM; i++) {
         if (!strcmp(name, functions[i])) {
             *p = look;
@@ -105,6 +107,9 @@ static void add_source(Parser *p, Query *q, bool outer) {
 static bool grouped(Query *q, Expr *e) {
     if (!e)
         return true;
+    for (Expr *x = e->extra; x; x = x->next)
+        if (!grouped(q, x))
+            return false;
     if (e->op != FIELD)
         return grouped(q, e->left) && grouped(q, e->right);
     for (int j = 0; j < q->ngroup; j++)
@@ -219,18 +224,19 @@ static void parse_query(Parser *p, Query *q) {
     for (int i = 0; i < q->n; i++) {
         Target *t = &q->targets[i];
         Type type = bind_expr(db, &q->scope, t->expr);
-        if (t->agg == SUM && type && type != INTEGER)
-            fail(db, "SUM requires integers");
+        if ((t->agg == SUM || t->agg == AVG) && type && type != INTEGER && type != REAL)
+            fail(db, "aggregate requires numbers");
         if (!t->agg && q->aggregate && !grouped(q, t->expr))
             fail(db, "ungrouped output column");
-        q->types[i] = t->agg == COUNT || t->agg == SUM ? INTEGER : type;
+        q->types[i] = t->agg == COUNT ? INTEGER : t->agg == AVG ? REAL : type;
     }
     if (take(p, "order"))
         parse_order(p, q);
     q->limit = take(p, "limit") ? positive(p) : INT64_MAX;
     if (take(p, "offset"))
         q->offset = positive(p);
-    finish(p);
+    if (!p->depth)
+        finish(p);
 }
 
 // Match a conjunct of the form indexed_key OP literal/outer_column.
@@ -312,6 +318,7 @@ static Result *group(DB *db, Query *q) {
             return r;
     }
     Result *r = append(db, q);
+    r->counts = reserve(db, q->n * sizeof(size_t));
     r->group = memcpy(reserve(db, q->ngroup * sizeof(Value)), keys, q->ngroup * sizeof(Value));
     r->next = *bucket;
     *bucket = r;
@@ -334,7 +341,14 @@ static void project(DB *db, Query *q, bool empty) {
         else if (t->agg == COUNT)
             dest->number += !t->expr || v.type != NIL;
         else if (v.type) {
-            if (!dest->type)
+            if (t->agg == AVG || (t->agg == SUM && v.type == REAL)) {
+                long double x = v.type == REAL ? (long double)v.real : (long double)v.number;
+                long double y = dest->type ? dest->real : 0;
+                dest->type = REAL;
+                dest->real = t->agg == SUM ? y + x : y + (x - y) / ++r->counts[i];
+                if (!isfinite(dest->real))
+                    fail(db, "aggregate overflow");
+            } else if (!dest->type)
                 *dest = v;
             else if (t->agg == SUM) {
                 if (__builtin_add_overflow(dest->number, v.number, &dest->number))
@@ -477,7 +491,7 @@ static void explain_plan(DB *db, Query *q) {
     strcpy(db->tag, "EXPLAIN");
 }
 
-void query(Parser *p, bool explain) {
+static void select_rows(Parser *p, bool explain, Expr *list) {
     DB *db = p->db;
     Query *q = reserve(db, sizeof *q);
     parse_query(p, q);
@@ -496,10 +510,30 @@ void query(Parser *p, bool explain) {
         if (q->norder && q->count)
             qsort_r(q->results, q->count, sizeof(Result *), sort_results, q);
     }
+    if (list) {
+        if (q->n != 1)
+            fail(db, "IN subquery must return one column");
+        list->element = q->types[0];
+        size_t n = 0;
+        for (size_t i = q->offset; i < q->count && n < (uint64_t)q->limit; i++, n++) {
+            Expr *x = reserve(db, sizeof *x);
+            x->literal = q->results[i]->data[0];
+            x->next = list->extra;
+            list->extra = x;
+        }
+        return;
+    }
     Output o = db->output;
     o.columns(o.context, q->n, q->names, q->types);
     size_t n = 0;
     for (size_t i = q->offset; i < q->count && n < (uint64_t)q->limit; i++, n++)
         o.row(o.context, q->n, q->results[i]->data);
     snprintf(db->tag, sizeof db->tag, "SELECT %zu", n);
+}
+
+void query(Parser *p, bool explain) {
+    select_rows(p, explain, NULL);
+}
+void subquery(Parser *p, Expr *list) {
+    select_rows(p, false, list);
 }

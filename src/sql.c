@@ -6,6 +6,128 @@ static void primary(Parser *p, Schema *s, uint32_t mask) {
         fail(p->db, "multiple primary keys");
     s->primary = mask;
 }
+static void column(Parser *p, Schema *s) {
+    DB *db = p->db;
+    if (s->count == MAX_COLS)
+        fail(db, "too many columns");
+    const char *name = identifier(p);
+    for (unsigned i = 0; i < s->count; i++)
+        if (!strcmp(s->cols[i].name, name))
+            fail(db, "duplicate column %s", name);
+    Column *col = &s->cols[s->count];
+    strcpy(col->name, name);
+    if (take(p, "int") || take(p, "integer") || take(p, "bigint"))
+        col->type = INTEGER;
+    else if (take(p, "real") || take(p, "float8"))
+        col->type = REAL;
+    else if (take(p, "double")) {
+        need(p, "precision");
+        col->type = REAL;
+    } else if (take(p, "text"))
+        col->type = TEXT;
+    else if (take(p, "bool") || take(p, "boolean"))
+        col->type = BOOLEAN;
+    else if (take(p, "varchar")) {
+        col->type = TEXT;
+        if (take(p, "(")) {
+            int64_t width = positive(p);
+            if (width < 1 || width > UINT16_MAX)
+                fail(db, "invalid varchar size");
+            col->width = width;
+            need(p, ")");
+        }
+    } else
+        fail(db, "unsupported data type");
+    for (;;) {
+        if (take(p, "default")) {
+            Expr *e = expression(p, 4);
+            if (e->op != LITERAL)
+                fail(db, "expected literal default");
+            Value v = e->literal;
+            unsigned j = s->count;
+            if (v.type == INTEGER && col->type == REAL)
+                v = (Value){.type = REAL, .real = (double)v.number};
+            if (v.type && v.type != col->type)
+                fail(db, "default type mismatch");
+            s->defaults[j].type = v.type;
+            if (v.type == TEXT) {
+                size_t n = strlen(v.text);
+                if (n >= sizeof s->defaults[j].data || (col->width && n > col->width))
+                    fail(db, "default too long");
+                strcpy(s->defaults[j].data, v.text);
+            } else
+                memcpy(s->defaults[j].data, &v.number, sizeof v.number);
+        } else if (take(p, "not")) {
+            need(p, "null");
+            col->required = true;
+        } else if (take(p, "unique"))
+            col->unique = true;
+        else if (take(p, "primary")) {
+            need(p, "key");
+            primary(p, s, 1u << s->count);
+        } else if (take(p, "references")) {
+            if (col->ref_table)
+                fail(db, "multiple references on one column");
+            Table target = lookup(db, identifier(p));
+            need(p, "(");
+            int j = field(db, &target.schema, identifier(p));
+            need(p, ")");
+            Column ref = target.schema.cols[j];
+            if (!ref.unique || ref.type != col->type)
+                fail(db, "reference requires a unique column of the same type");
+            col->ref_table = target.id;
+            col->ref_col = j;
+        } else
+            break;
+    }
+
+    if (s->primary == (1u << s->count))
+        col->unique = col->required = true;
+    s->count++;
+}
+static Value default_value(Schema *s, unsigned j) {
+    Value v = {.type = s->defaults[j].type};
+    if (v.type == TEXT)
+        v.text = s->defaults[j].data;
+    else
+        memcpy(&v.number, s->defaults[j].data, sizeof v.number);
+    return v;
+}
+
+static void alter(Parser *p) {
+    DB *db = p->db;
+    need(p, "table");
+    Table old = lookup(db, identifier(p)), updated = old;
+    Schema *s = &updated.schema;
+    need(p, "add");
+    take(p, "column");
+    column(p, s);
+    finish(p);
+    // Build a new heap before freeing old pages. Keep the table ID so
+    // foreign keys and catalog entries remain valid even on rollback.
+    s->first = s->last = 0;
+    memset(s->indexes, 0, sizeof s->indexes);
+    edit_page(db, old.id)->schema = *s;
+    prepare_indexes(db, &updated);
+    Scan scan = {.table = &old};
+    Value row[MAX_COLS];
+    Tid tid;
+    while (scan_next(db, &scan, row, &tid)) {
+        row[old.schema.count] = default_value(s, old.schema.count);
+        insert_row(db, &updated, row);
+    }
+    check_constraints(db, updated);
+    for (unsigned i = 0; i < old.schema.count; i++)
+        release_index(db, old.schema.indexes[i]);
+    uint32_t id = old.schema.first;
+    while (id) {
+        uint32_t next = read_page(db, id)->heap.next;
+        recycle_page(db, id);
+        id = next;
+    }
+    strcpy(db->tag, "ALTER TABLE");
+}
+
 static void create(Parser *p) {
     DB *db = p->db;
     bool unique = take(p, "unique");
@@ -53,61 +175,50 @@ static void create(Parser *p) {
             primary(p, &s, mask);
             continue;
         }
-        if (s.count == MAX_COLS)
-            fail(db, "too many columns");
-        const char *name = identifier(p);
-        for (unsigned i = 0; i < s.count; i++)
-            if (!strcmp(s.cols[i].name, name))
-                fail(db, "duplicate column %s", name);
-        Column *col = &s.cols[s.count];
-        strcpy(col->name, name);
-        if (take(p, "int") || take(p, "integer") || take(p, "bigint"))
-            col->type = INTEGER;
-        else if (take(p, "text"))
-            col->type = TEXT;
-        else if (take(p, "bool") || take(p, "boolean"))
-            col->type = BOOLEAN;
-        else if (take(p, "varchar")) {
-            col->type = TEXT;
-            if (take(p, "(")) {
-                int64_t width = positive(p);
-                if (width < 1 || width > UINT16_MAX)
-                    fail(db, "invalid varchar size");
-                col->width = width;
-                need(p, ")");
-            }
-        } else
-            fail(db, "unsupported data type");
-        for (;;) {
-            if (take(p, "not")) {
-                need(p, "null");
-                col->required = true;
-            } else if (take(p, "unique"))
-                col->unique = true;
-            else if (take(p, "primary")) {
-                need(p, "key");
-                primary(p, &s, 1u << s.count);
-            } else if (take(p, "references")) {
-                if (col->ref_table)
-                    fail(db, "multiple references on one column");
-                Table target = lookup(db, identifier(p));
-                need(p, "(");
-                int j = field(db, &target.schema, identifier(p));
-                need(p, ")");
-                Column ref = target.schema.cols[j];
-                if (!ref.unique || ref.type != col->type)
-                    fail(db, "reference requires a unique column of the same type");
-                col->ref_table = target.id;
-                col->ref_col = j;
-            } else
-                break;
-        }
-        s.count++;
+        column(p, &s);
     } while (take(p, ","));
     need(p, ")");
     finish(p);
     create_table(db, &s);
     strcpy(db->tag, "CREATE TABLE");
+}
+
+typedef struct Change {
+    struct Change *next;
+    Tid tid;
+    Value values[];
+} Change;
+static void returning(Parser *p, Schema *s, Change *head) {
+    DB *db = p->db;
+    if (!take(p, "returning")) {
+        finish(p);
+        return;
+    }
+    unsigned cols[MAX_COLS], n = 0;
+    if (take(p, "*"))
+        for (; n < s->count; n++)
+            cols[n] = n;
+    else
+        do {
+            if (n == MAX_COLS)
+                fail(db, "too many RETURNING fields");
+            cols[n++] = field(db, s, identifier(p));
+        } while (take(p, ","));
+    finish(p);
+    Type types[MAX_COLS];
+    const char *names[MAX_COLS];
+    for (unsigned i = 0; i < n; i++) {
+        types[i] = s->cols[cols[i]].type;
+        names[i] = s->cols[cols[i]].name;
+    }
+    Output o = db->output;
+    o.columns(o.context, n, names, types);
+    for (Change *c = head; c; c = c->next) {
+        Value row[MAX_COLS];
+        for (unsigned i = 0; i < n; i++)
+            row[i] = c->values[cols[i]];
+        o.row(o.context, n, row);
+    }
 }
 
 static void insert(Parser *p) {
@@ -133,30 +244,34 @@ static void insert(Parser *p) {
     prepare_indexes(db, &table);
     size_t count = 0;
     Scope empty = {0};
+    Change *head = NULL, **tail = &head;
     do {
         Value row[MAX_COLS] = {0};
+        for (unsigned j = 0; j < s->count; j++)
+            row[j] = default_value(s, j);
         need(p, "(");
         for (unsigned i = 0; i < n; i++) {
             if (i)
                 need(p, ",");
+            if (take(p, "default"))
+                continue;
             Expr *e = expression(p, 1);
             bind_expr(db, &empty, e);
             row[columns[i]] = evaluate(db, e, NULL);
         }
         need(p, ")");
         insert_row(db, &table, row);
+        Change *c = reserve(db, sizeof *c + s->count * sizeof(Value));
+        memcpy(c->values, row, s->count * sizeof(Value));
+        *tail = c;
+        tail = &c->next;
         count++;
     } while (take(p, ","));
-    finish(p);
     check_constraints(db, table);
+    returning(p, s, head);
     snprintf(db->tag, sizeof db->tag, "INSERT 0 %zu", count);
 }
 
-typedef struct Change {
-    struct Change *next;
-    Tid tid;
-    Value values[];
-} Change;
 static void modify(Parser *p, bool update) {
     DB *db = p->db;
     if (!update)
@@ -178,12 +293,11 @@ static void modify(Parser *p, bool update) {
             need(p, "=");
             set[j] = expression(p, 1);
             Type type = bind_expr(db, &scope, set[j]);
-            if (type && type != s->cols[j].type)
+            if (type && type != s->cols[j].type && !(type == INTEGER && s->cols[j].type == REAL))
                 fail(db, "type mismatch for %s", s->cols[j].name);
         } while (take(p, ","));
     }
     Expr *where = take(p, "where") ? expression(p, 1) : NULL;
-    finish(p);
     predicate(db, &scope, where);
     // Collect targets before changing slots. Each expression sees the old row.
     prepare_indexes(db, t);
@@ -204,16 +318,18 @@ static void modify(Parser *p, bool update) {
     plan_scan(db, &scan, where);
     Tid tid;
     Value row[MAX_COLS];
-    Change *head = NULL;
+    Change *head = NULL, **tail = &head;
     size_t count = 0;
     while (scan_next(db, &scan, row, &tid)) {
         if (!matches(db, where, row))
             continue;
-        Change *c = reserve(db, sizeof *c + (update ? s->count * sizeof(Value) : 0));
+        Change *c = reserve(db, sizeof *c + s->count * sizeof(Value));
         c->tid = tid;
-        c->next = head;
-        head = c;
-        if (update)
+        *tail = c;
+        tail = &c->next;
+        if (!update)
+            memcpy(c->values, row, s->count * sizeof(Value));
+        else
             for (unsigned i = 0; i < s->count; i++)
                 c->values[i] = set[i] ? evaluate(db, set[i], row) : row[i];
         count++;
@@ -234,6 +350,7 @@ static void modify(Parser *p, bool update) {
                 insert_row(db, t, c->values);
     if (count)
         check_constraints(db, *t);
+    returning(p, s, head);
     snprintf(db->tag, sizeof db->tag, "%s %zu", update ? "UPDATE" : "DELETE", count);
 }
 
@@ -331,7 +448,9 @@ static void execute(Parser *p) {
     if (strcmp(p->token, "update") && strcmp(p->token, "select") && strcmp(p->token, "show") &&
         strcmp(p->token, "explain"))
         db->row_merge = false;
-    if (take(p, "create"))
+    if (take(p, "alter"))
+        alter(p);
+    else if (take(p, "create"))
         create(p);
     else if (take(p, "drop")) {
         if (take(p, "index")) {

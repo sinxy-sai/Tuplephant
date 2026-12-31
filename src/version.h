@@ -1,1 +1,1 @@
-#define TUPLEPHANT_VERSION "0.5.0"
+#define TUPLEPHANT_VERSION "0.6.0"

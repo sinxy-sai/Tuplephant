@@ -37,7 +37,10 @@ typedef enum {
     LT,
     LE,
     AND,
-    OR
+    OR,
+    LIKE,
+    IN_LIST,
+    BETWEEN
 } Op;
 typedef struct Expr {
     Op op;
@@ -45,7 +48,8 @@ typedef struct Expr {
     const char *name, *qualifier;
     int index;
     Type type;
-    struct Expr *left, *right;
+    struct Expr *left, *right, *extra, *next;
+    Type element;
 } Expr;
 void advance(Parser *p);
 bool take(Parser *p, const char *s);
@@ -59,5 +63,6 @@ void predicate(DB *db, Scope *scope, Expr *e);
 Value evaluate(DB *db, Expr *e, const Value *row);
 bool matches(DB *db, Expr *e, const Value *row);
 void plan_scan(DB *db, Scan *scan, Expr *where);
+void subquery(Parser *p, Expr *list);
 void query(Parser *p, bool explain);
 #endif
