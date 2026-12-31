@@ -37,7 +37,17 @@ describe 'isolation and savepoints' do
   end
 
   it 'detects a row changed and then changed back' do
-    expect(concurrent('REPEATABLE READ','UPDATE t SET v=1 WHERE id=1; UPDATE t SET v=0 WHERE id=1;')).to include('serialization conflict')
+    session do |input,output,_|
+      input.puts 'BEGIN ISOLATION LEVEL REPEATABLE READ;'
+      expect(output.gets.chomp).to eq('BEGIN')
+      # The writer now holds an exclusive row lock until transaction end.
+      # Exercise ABA between snapshot acquisition and the first local write.
+      execute('UPDATE t SET v=1 WHERE id=1; UPDATE t SET v=0 WHERE id=1;')
+      input.puts 'UPDATE t SET v=7 WHERE id=1;'
+      expect(output.gets.chomp).to eq('UPDATE 1')
+      input.puts 'COMMIT;'
+      expect(output.gets).to include('serialization conflict')
+    end
     expect(execute('SELECT v FROM t WHERE id=1;')).to include('0')
   end
 

@@ -48,7 +48,9 @@ typedef struct {
     Expr *where, *group[MAX_KEYS];
     SortKey order[MAX_KEYS];
     int n, ngroup, norder;
-    bool aggregate, distinct, actual;
+    bool aggregate, distinct, actual, locking, exclusive;
+    Tid current;
+    WaitPolicy policy;
     size_t runs;
     int64_t limit, offset;
     Value row[MAX_FIELDS];
@@ -117,8 +119,8 @@ static void add_source(Parser *p, Query *q, bool outer) {
     if (take(p, "as"))
         src->alias = identifier(p);
     else if (p->kind == WORD) {
-        const char *keywords[] = {"on",    "left",   "inner", "join",  "where",
-                                  "limit", "offset", "order", "group", NULL};
+        const char *keywords[] = {"on",     "left",  "inner", "join", "where", "limit",
+                                  "offset", "order", "group", "for",  NULL};
         bool reserved = false;
         for (int i = 0; keywords[i]; i++)
             if (!strcmp(p->token, keywords[i]))
@@ -273,6 +275,22 @@ static void parse_query(Parser *p, Query *q) {
     q->limit = take(p, "limit") ? positive(p) : INT64_MAX;
     if (take(p, "offset"))
         q->offset = positive(p);
+    if (take(p, "for")) {
+        if (q->scope.n != 1 || q->aggregate || q->distinct || p->depth)
+            fail(db, "locking reads require a plain single-table query");
+        if (db->readonly)
+            fail(db, "read-only role");
+        q->locking = true;
+        q->exclusive = take(p, "update");
+        if (!q->exclusive)
+            need(p, "share");
+        if (take(p, "nowait"))
+            q->policy = NO_WAIT;
+        else if (take(p, "skip")) {
+            need(p, "locked");
+            q->policy = SKIP_LOCKED;
+        }
+    }
     if (!p->depth)
         finish(p);
 }
@@ -434,6 +452,8 @@ static void fill_result(DB *db, Query *q, Result *r, bool empty) {
 
 static void project(DB *db, Query *q, bool empty) {
     Result *r = q->aggregate ? group(db, q) : append(db, q);
+    if (q->locking)
+        r->tid = q->current;
     fill_result(db, q, r, empty);
 }
 static void range(DB *db, Scan *scan, Access *path, Value *row) {
@@ -461,7 +481,7 @@ void plan_scan(DB *db, Scan *scan, Expr *where) {
 }
 
 static bool enough(Query *q) {
-    return !q->distinct && !q->norder && !q->aggregate &&
+    return q->policy != SKIP_LOCKED && !q->distinct && !q->norder && !q->aggregate &&
            q->count >= (uint64_t)q->offset + (uint64_t)q->limit;
 }
 static struct Entry *hash_probe(DB *db, Access *path, Table *t, Value key) {
@@ -514,6 +534,8 @@ static void join(DB *db, Query *q, int level) {
             if (!scan_next(db, &scan, row, &tid))
                 break;
             path->scanned++;
+            if (q->locking)
+                q->current = tid;
         }
         if (!matches(db, path->on, q->row))
             continue;
@@ -732,7 +754,7 @@ static void select_rows(Parser *p, int explain, Expr *list) {
         return;
     }
     if (q->limit) {
-        if (q->norder && !q->aggregate && !q->distinct && !list && q->scope.n == 1) {
+        if (!q->locking && q->norder && !q->aggregate && !q->distinct && !list && q->scope.n == 1) {
             ordered_scan(db, q);
             if (q->runs) {
                 if (q->actual)
@@ -747,6 +769,19 @@ static void select_rows(Parser *p, int explain, Expr *list) {
             distinct(q);
         if (q->norder && q->count)
             qsort_r(q->results, q->count, sizeof(Result *), sort_results, q);
+    }
+    if (q->locking) {
+        schema_lock(db, false, q->policy);
+        size_t n = 0;
+        uint64_t max = (uint64_t)q->offset + (uint64_t)q->limit;
+        for (size_t i = 0; i < q->count && n < max; i++) {
+            Result *r = q->results[i];
+            if (row_lock(db, r->tid, q->exclusive, q->policy))
+                q->results[n++] = r;
+        }
+        q->count = n;
+        if (n)
+            recheck_locks(db, true);
     }
     if (q->actual) {
         explain_plan(db, q);

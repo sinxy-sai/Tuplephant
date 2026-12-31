@@ -13,10 +13,14 @@ struct Savepoint {
     uint32_t count, n, committed;
     off_t revision;
     bool ddl;
+    unsigned held;
     Mapping *snapshot;
     Image images[];
 };
 
+unsigned saved_locks(DB *db) {
+    return db->marks ? db->marks->held : 0;
+}
 static void pop(DB *db) {
     Savepoint *p = db->marks;
     db->marks = p->prev;
@@ -56,6 +60,7 @@ void savepoint(DB *db, const char *name) {
     p->committed = s->committed;
     p->revision = s->revision;
     p->ddl = db->ddl;
+    p->held = db->held;
 }
 
 void unwind(DB *db, const char *name, bool restore) {
@@ -70,6 +75,7 @@ void unwind(DB *db, const char *name, bool restore) {
         pop(db);
         return;
     }
+    unlock_to(db, p->held);
     discard(db);
     Store *s = &db->store;
     s->count = p->count;

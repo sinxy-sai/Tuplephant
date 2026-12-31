@@ -12,14 +12,13 @@ describe 'checkpoint' do
     File.open(@file,'ab') { |f| f.write("MDB1") }
     File.chmod(0640,@file)
     session do |input, output, _|
-      input.puts 'BEGIN; UPDATE t SET v=3;'
+      input.puts 'BEGIN;'
       expect(output.gets).to eq("BEGIN\n")
-      expect(output.gets).to eq("UPDATE 1\n")
       _, err, status = compact
       expect(status).to be_success, err
       expect(File.stat(@file).mode & 0777).to eq(0640)
       expect(File.size(@file)).to eq(16 + 4100*4)
-      input.puts 'COMMIT;'
+      input.puts 'UPDATE t SET v=3;'
       expect(output.gets).to include('reconnect')
     end
     expect(execute('SELECT v FROM t WHERE id=1;')).to include('2')

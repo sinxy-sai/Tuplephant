@@ -321,6 +321,7 @@ static void modify(Parser *p, bool update) {
         if (!matches(db, where, row))
             continue;
         Change *c = reserve(db, sizeof *c + s->count * sizeof(Value));
+        row_lock(db, tid, true, WAIT);
         c->tid = tid;
         if (update)
             c->version = next_version(db, tid);
@@ -333,6 +334,8 @@ static void modify(Parser *p, bool update) {
                 c->values[i] = set[i] ? evaluate(db, set[i], row) : row[i];
         count++;
     }
+    if (count)
+        recheck_locks(db, false);
     for (Change *c = head; c; c = c->next) {
         if (inplace && overwrite_row(db, t, c->tid, c->values, c->version)) {
             c->tid.page = 0;
@@ -414,6 +417,18 @@ static void execute(Parser *p) {
         strcpy(db->tag, "BEGIN");
         return;
     }
+    if (take(p, "set")) {
+        need(p, "lock_timeout");
+        if (!take(p, "="))
+            need(p, "to");
+        int64_t ms = positive(p);
+        if (ms > 3600000)
+            fail(db, "invalid lock timeout");
+        finish(p);
+        db->lock_timeout = ms;
+        strcpy(db->tag, "SET");
+        return;
+    }
     bool mark = take(p, "savepoint");
     if (mark || take(p, "release")) {
         if (!db->transaction)
@@ -436,6 +451,9 @@ static void execute(Parser *p) {
     }
     bool ddl = !strcmp(p->token, "create") || !strcmp(p->token, "drop") ||
                !strcmp(p->token, "alter") || !strcmp(p->token, "analyze");
+    if (ddl || !strcmp(p->token, "insert") || !strcmp(p->token, "update") ||
+        !strcmp(p->token, "delete"))
+        schema_lock(db, ddl, WAIT);
     if (take(p, "analyze"))
         analyze_table(p);
     else if (take(p, "alter"))
@@ -481,17 +499,57 @@ static void execute(Parser *p) {
         commit(db);
 }
 
+const char *sqlstate(const DB *db) {
+    const char *msg = db->error;
+    if (strstr(msg, "serialization conflict"))
+        return "40001";
+    if (strstr(msg, "deadlock detected"))
+        return "40P01";
+    if (strstr(msg, "lock timeout") || strstr(msg, "lock not available"))
+        return "55P03";
+    if (strstr(msg, "read-only"))
+        return "25006";
+    if (strstr(msg, "duplicate key"))
+        return "23505";
+    if (strstr(msg, "foreign key violation"))
+        return "23503";
+    if (strstr(msg, "null value in column"))
+        return "23502";
+    if (strstr(msg, "unknown table"))
+        return "42P01";
+    if (strstr(msg, "unknown column"))
+        return "42703";
+    if (strstr(msg, "division by zero"))
+        return "22012";
+    if (strstr(msg, "transaction aborted"))
+        return "25P02";
+    if (strstr(msg, "expected") || strstr(msg, "unsupported statement"))
+        return "42601";
+    return "XX000";
+}
 bool sql(DB *db, const char *source) {
-    db->tag[0] = 0;
-    db->error[0] = 0;
-    if (setjmp(db->recover)) {
-        discard(db);
-        db->failed = db->transaction;
+    unsigned held = db->held;
+    for (volatile int attempt = 0;; attempt++) {
+        db->retry = false;
+        db->tag[0] = db->error[0] = 0;
+        if (setjmp(db->recover)) {
+            release_all(db);
+            if (db->retry && attempt < 16) {
+                unlock_to(db, held);
+                if (!db->transaction)
+                    discard(db);
+                continue;
+            }
+            discard(db);
+            unlock_to(db, saved_locks(db));
+            db->failed = db->transaction;
+            return false;
+        }
+        Parser p = {.db = db, .input = source};
+        execute(&p);
+        if (!db->transaction)
+            unlock_to(db, 0);
         release_all(db);
-        return false;
+        return true;
     }
-    Parser p = {.db = db, .input = source};
-    execute(&p);
-    release_all(db);
-    return true;
 }
