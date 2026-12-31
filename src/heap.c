@@ -234,7 +234,30 @@ bool overwrite_row(DB *db, Table *t, Tid tid, Value *row) {
     if (slot.size != n)
         return false;
     memcpy(edit_page(db, tid.page)->bytes + slot.offset, bytes, n);
+    if (db->row_merge)
+        db->store.map[tid.page].writes[tid.slot / 64] |= UINT64_C(1) << (tid.slot % 64);
     return true;
+}
+
+// Under the commit lock compare each touched slot with every committed
+// version since BEGIN. Reapply only local bytes to the newer heap image.
+void merge_rows(DB *db, Mapping *map, const Page *old, Page *latest) {
+    size_t header = directory(old->heap.count);
+    if (header > PAGE_BYTES || memcmp(old, latest, header) || memcmp(old, map->dirty, header))
+        fail(db, "serialization conflict, heap changed");
+    bool any = false;
+    for (unsigned i = 0; i < old->heap.count; i++) {
+        if (!(map->writes[i / 64] & (UINT64_C(1) << (i % 64))))
+            continue;
+        Slot slot = slot_at(db, old, i);
+        if (!slot.size || memcmp(old->bytes + slot.offset, latest->bytes + slot.offset, slot.size))
+            fail(db, "serialization conflict, row changed");
+        memcpy(latest->bytes + slot.offset, map->dirty->bytes + slot.offset, slot.size);
+        any = true;
+    }
+    if (!any)
+        fail(db, "serialization conflict, not a row update");
+    *map->dirty = *latest;
 }
 
 static bool place(DB *db, uint32_t id, const unsigned char *buf, size_t size, Tid *tid) {

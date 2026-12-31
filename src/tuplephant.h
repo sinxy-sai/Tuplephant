@@ -87,6 +87,7 @@ _Static_assert(sizeof(Page) == PAGE_BYTES && sizeof(Column) == 76, "unexpected p
 typedef struct {
     off_t offset;
     Page *dirty;
+    uint64_t writes[16];
 } Mapping;
 typedef struct {
     int fd;
@@ -109,7 +110,17 @@ typedef struct {
     void (*row)(void *, int, const Value *);
 } Output;
 
+typedef struct Savepoint Savepoint;
+void clear_marks(DB *db);
+void savepoint(DB *db, const char *name);
+void unwind(DB *db, const char *name, bool restore);
+void merge_rows(DB *db, Mapping *map, const Page *old, Page *latest);
+
 struct DB {
+    Savepoint *marks;
+    size_t saved_bytes;
+    bool row_merge;
+    uint32_t write_table;
     Store store;
     bool transaction, failed, locked;
     Arena *arena;
