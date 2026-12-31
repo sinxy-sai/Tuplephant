@@ -3,21 +3,24 @@
 #include <string.h>
 
 typedef struct {
-    uint32_t id;
+    uint64_t id;
     Page page;
 } Image;
 
 struct Savepoint {
     char name[NAME_LEN];
     Savepoint *prev;
-    uint32_t count, n;
+    uint32_t count, n, committed;
+    off_t revision;
+    bool ddl;
+    Mapping *snapshot;
     Image images[];
 };
 
 static void pop(DB *db) {
     Savepoint *p = db->marks;
     db->marks = p->prev;
-    db->saved_bytes -= sizeof *p + p->n * sizeof(Image);
+    db->saved_bytes -= sizeof *p + p->n * sizeof(Image) + p->count * sizeof(Mapping);
     free(p);
 }
 void clear_marks(DB *db) {
@@ -30,7 +33,7 @@ void savepoint(DB *db, const char *name) {
     size_t n = 0;
     for (unsigned i = 0; i < s->count; i++)
         n += s->map[i].dirty != NULL;
-    size_t size = sizeof(Savepoint) + n * sizeof(Image);
+    size_t size = sizeof(Savepoint) + n * sizeof(Image) + s->count * sizeof(Mapping);
     if (size > 64u * 1024 * 1024 - db->saved_bytes)
         fail(db, "savepoint memory limit exceeded");
     Savepoint *p = malloc(size);
@@ -45,8 +48,14 @@ void savepoint(DB *db, const char *name) {
     for (unsigned i = 0; i < s->count; i++)
         if (s->map[i].dirty)
             p->images[p->n++] = (Image){i, *s->map[i].dirty};
-    // Savepoints retain page images, but not the optimistic row write set.
-    db->row_merge = false;
+    p->snapshot = (Mapping *)(p->images + n);
+    if (s->count)
+        memcpy(p->snapshot, s->map, s->count * sizeof(Mapping));
+    for (unsigned i = 0; i < s->count; i++)
+        p->snapshot[i].dirty = NULL;
+    p->committed = s->committed;
+    p->revision = s->revision;
+    p->ddl = db->ddl;
 }
 
 void unwind(DB *db, const char *name, bool restore) {
@@ -63,8 +72,12 @@ void unwind(DB *db, const char *name, bool restore) {
     }
     discard(db);
     Store *s = &db->store;
-    while (s->count < p->count)
-        s->map[s->count++] = (Mapping){0};
+    s->count = p->count;
+    s->committed = p->committed;
+    s->revision = p->revision;
+    db->ddl = p->ddl;
+    if (s->count)
+        memcpy(s->map, p->snapshot, s->count * sizeof(Mapping));
     for (unsigned i = 0; i < p->n; i++)
         *edit_page(db, p->images[i].id) = p->images[i].page;
     db->failed = false;

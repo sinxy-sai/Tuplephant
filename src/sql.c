@@ -186,6 +186,7 @@ static void create(Parser *p) {
 typedef struct Change {
     struct Change *next;
     Tid tid;
+    Version version;
     Value values[];
 } Change;
 static void returning(Parser *p, Schema *s, Change *head) {
@@ -304,12 +305,6 @@ static void modify(Parser *p, bool update) {
     // Collect targets before changing slots. Each expression sees the old row.
     prepare_indexes(db, t);
     bool inplace = update;
-    if (db->write_table && db->write_table != t->id)
-        db->row_merge = false;
-    db->write_table = t->id;
-    for (unsigned i = 0; i < s->count; i++)
-        if (set[i] && (s->cols[i].ref_table || (s->primary & (1u << i))))
-            db->row_merge = false;
     for (unsigned i = 0; i < s->count; i++) {
         IndexKey key = s->keys[i];
         for (unsigned k = 0; k < key.n; k++)
@@ -327,6 +322,8 @@ static void modify(Parser *p, bool update) {
             continue;
         Change *c = reserve(db, sizeof *c + s->count * sizeof(Value));
         c->tid = tid;
+        if (update)
+            c->version = next_version(db, tid);
         *tail = c;
         tail = &c->next;
         if (!update)
@@ -337,19 +334,18 @@ static void modify(Parser *p, bool update) {
         count++;
     }
     for (Change *c = head; c; c = c->next) {
-        if (inplace && overwrite_row(db, t, c->tid, c->values)) {
+        if (inplace && overwrite_row(db, t, c->tid, c->values, c->version)) {
             c->tid.page = 0;
             continue;
         }
-        db->row_merge = false;
         fetch_row(db, t, c->tid, row);
         index_change(db, t, row, c->tid, false);
-        remove_row(db, c->tid);
+        remove_row(db, t, c->tid);
     }
     if (update)
         for (Change *c = head; c; c = c->next)
             if (c->tid.page)
-                insert_row(db, t, c->values);
+                insert_version(db, t, c->values, c->version);
     if (count)
         check_constraints(db, *t);
     returning(p, s, head);
@@ -384,21 +380,29 @@ static void execute(Parser *p) {
             commit(db);
             strcpy(db->tag, "COMMIT");
         }
-        db->row_merge = db->failed = db->transaction = false;
+        db->ddl = db->failed = db->transaction = false;
+        db->isolation = SERIALIZABLE;
         return;
     }
     if (db->failed)
         fail(db, "transaction aborted, issue ROLLBACK");
-    if (!db->transaction)
+    if (!db->transaction) {
+        db->ddl = false;
         refresh(db);
+    } else if (db->isolation == READ_COMMITTED)
+        refresh_statement(db);
     if (take(p, "begin")) {
         take(p, "transaction");
-        bool repeatable = false;
+        Isolation level = SERIALIZABLE;
         if (take(p, "isolation")) {
             need(p, "level");
             if (take(p, "repeatable")) {
                 need(p, "read");
-                repeatable = true;
+                level = REPEATABLE_READ;
+            } else if (take(p, "read")) {
+                if (!take(p, "committed"))
+                    need(p, "uncommitted");
+                level = READ_COMMITTED;
             } else
                 need(p, "serializable");
         }
@@ -406,8 +410,7 @@ static void execute(Parser *p) {
         if (db->transaction)
             fail(db, "transaction already open");
         db->transaction = true;
-        db->row_merge = repeatable;
-        db->write_table = 0;
+        db->isolation = level;
         strcpy(db->tag, "BEGIN");
         return;
     }
@@ -428,11 +431,11 @@ static void execute(Parser *p) {
     }
     if (strcmp(p->token, "describe") && strcmp(p->token, "select") && strcmp(p->token, "show") &&
         strcmp(p->token, "explain")) {
-        if (strcmp(p->token, "update"))
-            db->row_merge = false;
         if (db->readonly)
             fail(db, "read-only role");
     }
+    bool ddl = !strcmp(p->token, "create") || !strcmp(p->token, "drop") ||
+               !strcmp(p->token, "alter") || !strcmp(p->token, "analyze");
     if (take(p, "analyze"))
         analyze_table(p);
     else if (take(p, "alter"))
@@ -470,6 +473,10 @@ static void execute(Parser *p) {
         query(p, run ? 2 : 1);
     } else
         fail(db, "unsupported statement near '%s'", p->token);
+    if (ddl) {
+        db->ddl = true;
+        edit_page(db, 0)->catalog.ddl_epoch++;
+    }
     if (!db->transaction)
         commit(db);
 }
