@@ -104,6 +104,7 @@ typedef struct {
     uint32_t count, committed, capacity;
     Mapping *map;
     unsigned hand;
+    int64_t hits, misses;
     struct {
         off_t offset;
         bool recent;
@@ -152,6 +153,8 @@ typedef struct {
 Mark mark_memory(DB *db);
 void rewind_memory(DB *db, Mark mark);
 void release_all(DB *db);
+int csv(const char *path, const char *table, bool load);
+void open_existing(DB *db, const char *path, bool writable);
 void open_store(DB *db, const char *path);
 void refresh(DB *db);
 void discard(DB *db);

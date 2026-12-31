@@ -126,11 +126,12 @@ static void sync_directory(DB *db, const char *path) {
         fail(db, "cannot sync database directory");
 }
 
-static void load_store(DB *db, const char *path, bool readonly) {
+static void load_store(DB *db, const char *path, bool readonly, bool create) {
     uint16_t probe = 1;
     if (*(unsigned char *)&probe != 1)
         fail(db, "little endian required");
-    db->store.fd = open(path, (readonly ? O_RDONLY : O_RDWR | O_CREAT) | O_CLOEXEC, 0600);
+    db->store.fd =
+        open(path, (readonly ? O_RDONLY : O_RDWR | (create ? O_CREAT : 0)) | O_CLOEXEC, 0600);
     if (db->store.fd < 0)
         fail(db, "cannot open %s: %s", path, strerror(errno));
     if (!readonly)
@@ -138,8 +139,11 @@ static void load_store(DB *db, const char *path, bool readonly) {
     refresh(db);
 }
 
+void open_existing(DB *db, const char *path, bool writable) {
+    load_store(db, path, !writable, false);
+}
 void open_store(DB *db, const char *path) {
-    load_store(db, path, false);
+    load_store(db, path, false, true);
 }
 
 static uint32_t allocate(DB *db) {
@@ -193,10 +197,12 @@ const Page *read_page(DB *db, uint32_t id) {
     // image. Dirty copies live in the private write set and stay pinned.
     for (unsigned i = 0; i < CACHE_SIZE; i++) {
         if (s->cache[i].offset == m.offset) {
+            s->hits++;
             s->cache[i].recent = true;
             return &s->cache[i].data;
         }
     }
+    s->misses++;
     unsigned slot;
     do {
         slot = s->hand++ % CACHE_SIZE;
@@ -425,7 +431,7 @@ static int copy_snapshot(DB *db, const char *source, const char *target, char *t
         fprintf(stderr, "ERROR: %s\n", db->error);
         return 1;
     }
-    load_store(db, source, true);
+    load_store(db, source, true, false);
     struct stat original;
     if (compact) {
         // Serialize the final replay and atomic replacement with appends.
