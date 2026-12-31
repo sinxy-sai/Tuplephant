@@ -414,6 +414,7 @@ int compare(Value a, Value b) {
 // multi-row change, including rows that swapped keys in a single UPDATE.
 typedef struct Key {
     struct Key *next;
+    Tid tid;
     Value values[];
 } Key;
 #define BUCKETS 1024
@@ -447,6 +448,7 @@ static Key **keys(DB *db, Table *t, uint32_t mask) {
         }
         Key *k = reserve(db, sizeof(Key) + n * sizeof(Value));
         k->next = *head;
+        k->tid = tid;
         memcpy(k->values, key, n * sizeof(Value));
         *head = k;
     }
@@ -482,6 +484,11 @@ void check_constraints(DB *db, Table table) {
                     k = k->next;
                 if (!k)
                     fail(db, "foreign key violation on %s.%s", t.schema.name, col.name);
+                // Only a new reference in this transaction needs protection.
+                // Publication revalidates under flock and must never wait here.
+                if (!db->locked && db->held && t.id == table.id &&
+                    (row_version(db, tid).generation & PENDING))
+                    row_lock(db, k->tid, KEY_SHARE, WAIT);
             }
         }
     }

@@ -106,13 +106,25 @@ void schema_lock(DB *db, bool exclusive, WaitPolicy policy) {
     acquire(db, 0, exclusive ? F_WRLCK : F_RDLCK, policy == SKIP_LOCKED ? NO_WAIT : policy);
 }
 
-bool row_lock(DB *db, Tid tid, bool exclusive, WaitPolicy policy) {
+bool row_lock(DB *db, Tid tid, LockMode mode, WaitPolicy policy) {
     Version v = row_version(db, tid);
     if (v.id & LOCAL_ROW)
         return true;
     if (!v.id || v.id >= LOCAL_ROW)
         fail(db, "invalid row identity");
-    return acquire(db, v.id, exclusive ? F_WRLCK : F_RDLCK, policy);
+    // Two independent bytes implement the four PostgreSQL conflict sets.
+    // Every mode protects the key. Only UPDATE needs it exclusively.
+    // SHARE and NO KEY UPDATE additionally protect the rest of the row.
+    unsigned before = db->held;
+    if (!acquire(db, v.id, mode == ROW_UPDATE ? F_WRLCK : F_RDLCK, policy))
+        return false;
+    if (mode == KEY_SHARE || mode == ROW_UPDATE)
+        return true;
+    if (acquire(db, LOCAL_ROW + v.id, mode == ROW_SHARE ? F_RDLCK : F_WRLCK, policy))
+        return true;
+    // SKIP LOCKED on the second byte must not keep a partial key lock.
+    unlock_to(db, before);
+    return false;
 }
 
 void checkpoint_guard(DB *db) {
