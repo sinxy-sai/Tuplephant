@@ -48,6 +48,7 @@ static size_t heap_rows(DB *db, Table *t, unsigned char *owner, unsigned kind) {
     Value v[MAX_COLS];
     Mark m = mark_memory(db);
     while (scan_next(db, &scan, v, &tid)) {
+        check_chain(db, tid);
         for (unsigned i = 0; i < t->schema.count; i++) {
             Column c = t->schema.cols[i];
             if ((!v[i].type && c.required) ||

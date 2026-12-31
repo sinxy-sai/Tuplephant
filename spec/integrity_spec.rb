@@ -17,12 +17,12 @@ describe 'v1 on-disk compatibility and verification' do
     expect(execute('SELECT v FROM t WHERE id=1;')).to include('ok')
     expect(File.binread(@file)).to eq(old)
     execute("UPDATE t SET id=3 WHERE id=1; ALTER TABLE t ADD cost REAL DEFAULT 2.5;")
-    expect(File.binread(@file,4,old.size)).to eq('MDB2')
+    expect(File.binread(@file,4,old.size)).to eq('MDB3')
     expect(verify.last).to be_success
     expect(execute('SELECT * FROM t WHERE id=3;')).to include('3 | ok | 2.5')
     execute("INSERT INTO t(id) VALUES (3);", error: 'duplicate key')
     expect(Open3.capture3('./tuplephant','--checkpoint',@file).last).to be_success
-    expect(File.binread(@file,4)).to eq('MDB2')
+    expect(File.binread(@file,4)).to eq('MDB3')
     expect(verify.last).to be_success
   end
 

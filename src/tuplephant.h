@@ -53,6 +53,7 @@ typedef struct {
 typedef struct {
     uint32_t count, free_head;
     uint32_t tables[MAX_TABLES];
+    uint32_t next_lo, next_hi, ddl_epoch;
 } Catalog;
 
 typedef struct {
@@ -97,7 +98,8 @@ _Static_assert(sizeof(Page) == PAGE_BYTES && sizeof(Column) == 76, "unexpected p
 typedef struct {
     off_t offset;
     Page *dirty;
-    uint64_t writes[16];
+    uint32_t heap_table;
+    bool fresh;
 } Mapping;
 typedef struct {
     int fd;
@@ -125,16 +127,33 @@ typedef struct Savepoint Savepoint;
 void clear_marks(DB *db);
 void savepoint(DB *db, const char *name);
 void unwind(DB *db, const char *name, bool restore);
-void merge_rows(DB *db, Mapping *map, const Page *old, Page *latest);
+typedef enum { SERIALIZABLE, REPEATABLE_READ, READ_COMMITTED } Isolation;
+#define LOCAL_ROW (UINT64_C(1) << 61)
+#define LEGACY_ROW (UINT64_C(1) << 60)
+#define PENDING (UINT64_C(1) << 63)
+typedef struct {
+    uint64_t id, generation, previous;
+} Version;
+typedef struct Delta Delta;
+Delta *capture_writes(DB *db);
+void restore_writes(DB *db, Delta *writes);
+void publish_versions(DB *db);
+void prune_versions(DB *db, Page *page);
+void base_image(DB *db, uint32_t id, Page *page);
+void refresh_statement(DB *db);
+Version row_version(DB *db, Tid tid);
+void check_chain(DB *db, Tid tid);
+Version next_version(DB *db, Tid tid);
 
 struct DB {
     Savepoint *marks;
     size_t saved_bytes;
-    bool row_merge, readonly;
+    bool ddl, readonly;
+    Isolation isolation;
+    uint64_t local_id;
     unsigned nparams;
     Value params[MAX_PARAMS];
     Type param_types[MAX_PARAMS];
-    uint32_t write_table;
     Store store;
     bool transaction, failed, locked;
     FILE *spool;
@@ -187,7 +206,8 @@ void fetch_row(DB *db, Table *t, Tid tid, Value *out);
 void peek_row(DB *db, Table *t, Tid tid, Value *out);
 void prepare_indexes(DB *db, Table *t);
 void index_change(DB *db, Table *t, Value *row, Tid tid, bool add);
-bool overwrite_row(DB *db, Table *t, Tid tid, Value *row);
+bool overwrite_row(DB *db, Table *t, Tid tid, Value *row, Version v);
+void insert_version(DB *db, Table *table, Value *values, Version v);
 Tid index_tid(DB *db, uint32_t root, unsigned position);
 void release_index(DB *db, uint32_t root);
 void define_index(DB *db, const char *name, Table *table, IndexKey key);
@@ -195,7 +215,7 @@ void index_fetch(DB *db, Table *t, uint32_t root, unsigned n, Value *row);
 void check_constraints(DB *db, Table table);
 bool scan_next(DB *db, Scan *scan, Value *values, Tid *tid);
 void insert_row(DB *db, Table *table, Value *values);
-void remove_row(DB *db, Tid tid);
+void remove_row(DB *db, Table *t, Tid tid);
 unsigned hash_value(unsigned hash, Value v);
 int compare(Value a, Value b);
 bool sql(DB *db, const char *source);

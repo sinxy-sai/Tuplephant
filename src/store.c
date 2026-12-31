@@ -80,9 +80,11 @@ typedef struct {
 // Old readers reject new commits before attempting to mutate a tree
 // or a schema whose representation they do not understand.
 #define LEGACY_FRAME 0x3142444dU
-#define FRAME_MAGIC 0x3242444dU
+#define V2_FRAME 0x3242444dU
+#define FRAME_MAGIC 0x3342444dU
 static bool valid_header(Header h) {
-    return (h.magic == FRAME_MAGIC || h.magic == LEGACY_FRAME) && h.count && h.count == ~h.inverse;
+    return (h.magic == FRAME_MAGIC || h.magic == LEGACY_FRAME || h.magic == V2_FRAME) && h.count &&
+           h.count == ~h.inverse;
 }
 _Static_assert(sizeof(Record) == 4100 && sizeof(Header) == 12, "unexpected frame layout");
 static uint32_t crc(uint32_t c, const void *bytes, size_t n) {
@@ -168,15 +170,19 @@ static uint32_t allocate(DB *db) {
     return s->count++;
 }
 
-void discard(DB *db) {
+static void reset_pages(DB *db) {
     Store *s = &db->store;
     for (uint32_t i = 0; i < s->count; i++) {
-        if (s->map[i].dirty)
-            memset(s->map[i].writes, 0, sizeof s->map[i].writes);
+        s->map[i].heap_table = 0;
+        s->map[i].fresh = false;
         free(s->map[i].dirty);
         s->map[i].dirty = NULL;
     }
     s->count = s->committed;
+}
+void discard(DB *db) {
+    Store *s = &db->store;
+    reset_pages(db);
     if (db->locked)
         flock(s->fd, LOCK_UN);
     db->locked = false;
@@ -245,11 +251,14 @@ uint32_t new_page(DB *db) {
     } else
         id = allocate(db);
     memset(edit_page(db, id), 0, PAGE_BYTES);
+    db->store.map[id].fresh = true;
+    db->store.map[id].heap_table = 0;
     return id;
 }
 void recycle_page(DB *db, uint32_t id) {
     Catalog *catalog = &edit_page(db, 0)->catalog;
     Page *page = edit_page(db, id);
+    db->store.map[id].heap_table = 0;
     memset(page, 0, PAGE_BYTES);
     page->heap.next = catalog->free_head;
     catalog->free_head = id;
@@ -266,15 +275,15 @@ static off_t file_size(DB *db) {
 
 // Rebuild the logical-to-physical page map from the committed prefix only.
 // Reject damaged complete frames. A torn final append is safe to ignore.
-static void replay(DB *db, bool rebase) {
+static void replay(DB *db) {
     Store *s = &db->store;
     off_t end = file_size(db);
     // Never treat a small unrelated file as a torn first commit.
     if (!s->revision && end && end < (off_t)sizeof(Header)) {
-        uint32_t prefix = 0, magic = FRAME_MAGIC, legacy = LEGACY_FRAME;
+        uint32_t prefix = 0, magic = FRAME_MAGIC, legacy = LEGACY_FRAME, v2 = V2_FRAME;
         size_t n = end < 4 ? end : 4;
         io(db, db->store.fd, false, 0, &prefix, n);
-        if (memcmp(&prefix, &magic, n) && memcmp(&prefix, &legacy, n))
+        if (memcmp(&prefix, &magic, n) && memcmp(&prefix, &legacy, n) && memcmp(&prefix, &v2, n))
             fail(db, "unrecognized database file");
     }
     while (end - s->revision >= (off_t)sizeof(Header)) {
@@ -298,20 +307,6 @@ static void replay(DB *db, bool rebase) {
         io(db, db->store.fd, false, pos + length - sizeof expected, &expected, sizeof expected);
         if (expected != ~sum)
             fail(db, "transaction checksum mismatch");
-        if (rebase) {
-            for (uint32_t i = 0; i < header.count; i++) {
-                Record r;
-                io(db, s->fd, false, pos + i * sizeof r, &r, sizeof r);
-                if (!r.id || r.id == db->write_table)
-                    fail(db, "serialization conflict, schema changed");
-                if (r.id < s->count && s->map[r.id].dirty) {
-                    Mapping *m = &s->map[r.id];
-                    Page old;
-                    io(db, s->fd, false, m->offset, &old, sizeof old);
-                    merge_rows(db, m, &old, &r.page);
-                }
-            }
-        }
         for (uint32_t i = 0; i < header.count; i++) {
             uint32_t id;
             io(db, db->store.fd, false, pos, &id, sizeof id);
@@ -328,10 +323,34 @@ static void replay(DB *db, bool rebase) {
 }
 void refresh(DB *db) {
     lock(db, LOCK_SH);
-    replay(db, false);
+    replay(db);
     lock(db, LOCK_UN);
 }
 
+void base_image(DB *db, uint32_t id, Page *page) {
+    Mapping m = db->store.map[id];
+    if (!m.offset)
+        fail(db, "missing original page");
+    io(db, db->store.fd, false, m.offset, page, PAGE_BYTES);
+}
+// Caller holds a file lock. Keep it across validation and publication.
+static void advance_snapshot(DB *db) {
+    Mark mark = mark_memory(db);
+    Delta *changes = capture_writes(db);
+    reset_pages(db);
+    replay(db);
+    restore_writes(db, changes);
+    rewind_memory(db, mark);
+}
+void refresh_statement(DB *db) {
+    lock(db, LOCK_SH);
+    if (file_size(db) != db->store.revision) {
+        if (db->ddl)
+            fail(db, "serialization conflict, schema changed");
+        advance_snapshot(db);
+    }
+    lock(db, LOCK_UN);
+}
 static void write_frame(DB *db, int fd, off_t pos, uint32_t n, bool all) {
     Store *s = &db->store;
     Header header = {FRAME_MAGIC, n, ~n};
@@ -342,6 +361,8 @@ static void write_frame(DB *db, int fd, off_t pos, uint32_t n, bool all) {
         if (!all && !s->map[i].dirty)
             continue;
         Record record = {i, *read_page(db, i)};
+        if (all && s->map[i].heap_table)
+            prune_versions(db, &record.page);
         io(db, fd, true, pos, &record, sizeof record);
         sum = crc(sum, &record, sizeof record);
         pos += sizeof record;
@@ -354,26 +375,15 @@ static void write_frame(DB *db, int fd, off_t pos, uint32_t n, bool all) {
 
 void commit(DB *db) {
     Store *s = &db->store;
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < s->count; i++)
-        if (s->map[i].dirty)
-            n++;
-    if (!n)
+    bool dirty = false;
+    for (unsigned i = 0; i < s->count; i++)
+        dirty |= s->map[i].dirty != NULL;
+    if (!dirty)
         return;
     lock(db, LOCK_EX);
-    // An intervening complete transaction wins. Never replace its bytes.
     off_t end = file_size(db);
-    if (end != s->revision && db->row_merge && s->count == s->committed) {
-        for (unsigned i = 0; i < s->count; i++)
-            if (s->map[i].dirty) {
-                bool any = false;
-                for (unsigned j = 0; j < 16; j++)
-                    any |= s->map[i].writes[j] != 0;
-                if (!any)
-                    fail(db, "serialization conflict, retry transaction");
-            }
-        replay(db, true);
-    }
+    if (end != s->revision && db->isolation != SERIALIZABLE && !db->ddl)
+        advance_snapshot(db);
     if (end != s->revision) {
         Header next;
         if (end - s->revision >= (off_t)sizeof next) {
@@ -384,6 +394,14 @@ void commit(DB *db) {
         }
         if (ftruncate(s->fd, s->revision) < 0)
             fail(db, "cannot trim incomplete transaction");
+    }
+    publish_versions(db);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < s->count; i++)
+        n += s->map[i].dirty != NULL;
+    if (!n) {
+        discard(db);
+        return;
     }
     write_frame(db, s->fd, s->revision, n, false);
     off_t pos = s->revision + sizeof(Header);
@@ -441,7 +459,7 @@ static int copy_snapshot(DB *db, const char *source, const char *target, char *t
     if (compact) {
         // Serialize the final replay and atomic replacement with appends.
         lock(db, LOCK_EX);
-        replay(db, false);
+        replay(db);
         struct stat named;
         if (fstat(db->store.fd, &original) || lstat(source, &named) || !S_ISREG(named.st_mode) ||
             named.st_ino != original.st_ino || named.st_dev != original.st_dev ||
@@ -457,9 +475,22 @@ static int copy_snapshot(DB *db, const char *source, const char *target, char *t
     if (compact &&
         (fchown(fd, original.st_uid, original.st_gid) || fchmod(fd, original.st_mode & 0777)))
         fail(db, "cannot preserve database permissions");
-    if (db->store.count)
+    if (db->store.count) {
+        // A compact image has no history. Active snapshots still read
+        // immutable versions through their original open file descriptors.
+        Catalog c = read_page(db, 0)->catalog;
+        if (c.count > MAX_TABLES)
+            fail(db, "invalid catalog");
+        for (unsigned i = 0; i < c.count; i++) {
+            Table t = table_at(db, c.tables[i]);
+            for (uint32_t id = t.schema.first; id; id = read_page(db, id)->heap.next) {
+                if (id >= db->store.count || db->store.map[id].heap_table)
+                    fail(db, "invalid heap chain");
+                db->store.map[id].heap_table = t.id;
+            }
+        }
         write_frame(db, fd, 0, db->store.count, true);
-    else if (fdatasync(fd) < 0)
+    } else if (fdatasync(fd) < 0)
         fail(db, "cannot sync empty backup");
     if (compact) {
         if (fsync(fd) || rename(temp, target))
