@@ -1,5 +1,6 @@
 #ifndef TUPLEPHANT_H
 #define TUPLEPHANT_H
+#include "version.h"
 #include <setjmp.h>
 #include <stdbool.h>
 #include <stdint.h>

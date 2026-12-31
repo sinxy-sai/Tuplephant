@@ -2,7 +2,7 @@ CC = gcc
 CFLAGS ?= -std=gnu11 -Wall -Wextra -O2
 SOURCES = db.c $(wildcard src/*.c)
 
-.PHONY: all run clean test check sanitize format
+.PHONY: bench all run clean test check sanitize format
 
 all: tuplephant db
 
@@ -21,6 +21,9 @@ clean:
 
 test: all
 	bundle exec rspec
+
+bench: tuplephant
+	python3 spec/benchmark.py
 
 check: test
 	python3 spec/compare_sql.py
