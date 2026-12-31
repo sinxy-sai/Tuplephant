@@ -4,7 +4,8 @@
 #include <stdbool.h>
 #include <stdio.h>
 typedef struct {
-    int socket;
+    int socket, control;
+    unsigned int secret;
     SSL_CTX *context;
     SSL *tls;
 } Wire;

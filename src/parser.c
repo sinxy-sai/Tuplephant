@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 void advance(Parser *p) {
     const unsigned char *s = (const unsigned char *)p->input;
@@ -174,7 +175,22 @@ Expr *expression(Parser *p, int precedence) {
     else if (!take(p, "null")) {
         e->op = FIELD;
         e->name = identifier(p);
-        if (take(p, ".")) {
+        if (!strcmp(e->name, "current_user") || !strcmp(e->name, "session_user")) {
+            e->op = LITERAL;
+            e->literal = (Value){.type = TEXT, .text = *db->username ? db->username : "local"};
+        } else if (take(p, "(")) {
+            need(p, ")");
+            e->op = LITERAL;
+            if (!strcmp(e->name, "pg_backend_pid"))
+                e->literal = (Value){.type = INTEGER, .number = getpid()};
+            else if (!strcmp(e->name, "current_database"))
+                e->literal =
+                    (Value){.type = TEXT, .text = *db->database ? db->database : "tuplephant"};
+            else if (!strcmp(e->name, "version"))
+                e->literal = (Value){.type = TEXT, .text = "Tuplephant " TUPLEPHANT_VERSION};
+            else
+                fail(db, "unknown function %s", e->name);
+        } else if (take(p, ".")) {
             e->qualifier = e->name;
             e->name = identifier(p);
         }

@@ -2,6 +2,7 @@
 #define TUPLEPHANT_H
 #include "version.h"
 #include <setjmp.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -161,7 +162,8 @@ struct DB {
     bool retry;
     Savepoint *marks;
     size_t saved_bytes;
-    bool ddl, readonly, describing, tx_control;
+    bool ddl, readonly, describing, tx_control, tx_readonly;
+    char username[64], database[64], application[64];
     Isolation isolation;
     uint64_t local_id;
     unsigned nparams;
@@ -178,6 +180,8 @@ struct DB {
 };
 
 _Noreturn void fail(DB *db, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+extern volatile sig_atomic_t cancelled;
+void check_cancel(DB *db);
 void *reserve(DB *db, size_t bytes);
 typedef struct {
     Arena *block;

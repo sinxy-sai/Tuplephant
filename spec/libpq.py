@@ -4,6 +4,7 @@ import ctypes as c
 import os
 import secrets
 import struct
+import time
 import tempfile
 from tls import identity, server
 
@@ -88,6 +89,26 @@ def test(port, passwords, root):
         finally:
             clear(result)
         check(w, params(w, b"SELECT $1::bigint + 1", 1, None, args, None, None, 0), 2, b"2")
+        waiter = login("writer", passwords["writer"])
+        try:
+            check(w, execute(w, b"BEGIN; SELECT id FROM t FOR UPDATE;"), 2)
+            check(waiter, execute(waiter, b"SET lock_timeout=3000"))
+            assert api("PQsendQuery",integer,ptr,string)(waiter,b"DELETE FROM t") == 1
+            time.sleep(0.1)
+            cancel = api("PQgetCancel",ptr,ptr)(waiter)
+            try:
+                reason = c.create_string_buffer(256)
+                assert api("PQcancel",integer,ptr,ptr,integer)(cancel,reason,256) == 1, reason.value
+            finally:
+                api("PQfreeCancel",None,ptr)(cancel)
+            next_result = api("PQgetResult",ptr,ptr)
+            check(waiter, next_result(waiter), 7)
+            assert b"cancelled" in error(waiter), error(waiter)
+            assert not next_result(waiter)
+            check(w, execute(w,b"ROLLBACK"))
+            check(waiter,execute(waiter,b"SELECT count(*) FROM t"),2,b"1")
+        finally:
+            finish(waiter)
         for sql in (b"UPDATE t SET v='bad'", b"DELETE FROM t", b"ANALYZE t",
                     b"DROP TABLE t", b"INSERT INTO t VALUES (2,NULL)"):
             check(r, execute(r, sql), 7)

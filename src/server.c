@@ -5,12 +5,15 @@
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <openssl/rand.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 // PostgreSQL v3 with text results. Unix access uses directory permissions.
@@ -66,18 +69,30 @@ static void parameter(FILE *out, const char *name, const char *value) {
     string(out, value);
 }
 
-static bool authenticate(DB *db, Wire *wire, FILE *out, char *data, size_t len) {
-    char *user = NULL, *end = data + len;
+static bool startup_options(DB *db, char *data, size_t len) {
+    char *end = data + len;
     for (char *p = data + 4; p < end && *p;) {
         char *key = p;
         p += strlen(p) + 1;
         if (p >= end)
             return false;
-        if (!strcmp(key, "user"))
-            user = p;
+        if (!strcmp(key, "user")) {
+            if (strlen(p) >= sizeof db->username)
+                return false;
+            strcpy(db->username, p);
+        } else if (!strcmp(key, "database"))
+            snprintf(db->database, sizeof db->database, "%.63s", p);
+        else if (!strcmp(key, "application_name"))
+            snprintf(db->application, sizeof db->application, "%.63s", p);
+        else if (!strcmp(key, "client_encoding") && strcasecmp(p, "UTF8") && strcasecmp(p, "UTF-8"))
+            return false;
         p += strlen(p) + 1;
     }
-    db->readonly = user && !strcmp(user, "reader");
+    return true;
+}
+static bool authenticate(DB *db, Wire *wire, FILE *out) {
+    const char *user = db->username;
+    db->readonly = !strcmp(user, "reader");
     const char *password = db->readonly                      ? getenv("TUPLEPHANT_READER_PASSWORD")
                            : user && !strcmp(user, "writer") ? getenv("TUPLEPHANT_WRITER_PASSWORD")
                                                              : NULL;
@@ -117,13 +132,25 @@ static bool startup(DB *db, Wire *wire, FILE *out, bool tcp) {
         if (len >= 4)
             memcpy(&version, data, 4);
         version = ntohl(version);
+        if (len == 12 && version == 80877102) {
+            // CancelRequest carries a backend PID and a random 32-bit key.
+            // Only the listener, which owns the child list, can dispatch it.
+            send(wire->control, data + 4, 8, MSG_NOSIGNAL);
+            free(data);
+            return false;
+        }
         bool valid = len > 4 && !data[len - 1];
         if (tcp && !wire->tls && valid && (version >> 16) == 3) {
             free(data);
             error_response(out, "28000", "TLS required");
             return false;
         }
-        if (tcp && valid && (version >> 16) == 3 && !authenticate(db, wire, out, data, len)) {
+        if (valid && (version >> 16) == 3 && !startup_options(db, data, len)) {
+            free(data);
+            error_response(out, "22023", "invalid startup options, UTF8 required");
+            return false;
+        }
+        if (tcp && valid && (version >> 16) == 3 && !authenticate(db, wire, out)) {
             free(data);
             error_response(out, "28P01", "authentication failed");
             return false;
@@ -156,6 +183,16 @@ static bool startup(DB *db, Wire *wire, FILE *out, bool tcp) {
     parameter(out, "server_encoding", "UTF8");
     parameter(out, "standard_conforming_strings", "on");
     parameter(out, "integer_datetimes", "on");
+    parameter(out, "session_authorization", db->username);
+    parameter(out, "application_name", db->application);
+    parameter(out, "DateStyle", "ISO, MDY");
+    parameter(out, "TimeZone", "UTC");
+    parameter(out, "IntervalStyle", "postgres");
+    parameter(out, "is_superuser", "off");
+    parameter(out, "in_hot_standby", "off");
+    message(out, 'K', 8);
+    number(out, getpid());
+    number(out, wire->secret);
     return true;
 }
 
@@ -357,6 +394,43 @@ static bool verify_store(const char *path) {
     return true;
 }
 
+static void request_cancel(int sig) {
+    (void)sig;
+    cancelled = 1;
+}
+typedef struct {
+    pid_t pid;
+    uint32_t key;
+} Backend;
+#define CONNECTIONS 128
+// Reap only here. A PID cannot be recycled between matching the key
+// and signalling our child because no other process can reap it.
+static int poll_clients(int listener, int channel, Backend *sessions) {
+    for (unsigned i = 0; i < CONNECTIONS; i++) {
+        pid_t pid = sessions[i].pid;
+        if (pid > 0 && waitpid(pid, NULL, WNOHANG) == pid)
+            sessions[i] = (Backend){0};
+    }
+    struct pollfd fds[] = {{.fd = listener, .events = POLLIN}, {.fd = channel, .events = POLLIN}};
+    int result = poll(fds, 2, 250);
+    if (result <= 0)
+        return result;
+    if (fds[1].revents & POLLIN) {
+        uint32_t request[2];
+        if (recv(channel, request, sizeof request, 0) == sizeof request) {
+            for (unsigned i = 0; i < CONNECTIONS; i++) {
+                Backend b = sessions[i];
+                if (b.pid > 0 && (uint32_t)b.pid == ntohl(request[0]) &&
+                    b.key == ntohl(request[1])) {
+                    kill(b.pid, SIGUSR1);
+                    break;
+                }
+            }
+        }
+    }
+    return !!(fds[0].revents & POLLIN);
+}
+
 static volatile sig_atomic_t stopping;
 static void stop(int sig) {
     (void)sig;
@@ -430,7 +504,7 @@ static int accept_clients(const char *path, int listener, const char *label, SSL
     sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
-    signal(SIGCHLD, SIG_IGN);
+    signal(SIGCHLD, SIG_DFL);
     signal(SIGPIPE, SIG_IGN);
     if (listen(listener, 16) < 0) {
         perror("listen");
@@ -439,8 +513,21 @@ static int accept_clients(const char *path, int listener, const char *label, SSL
         close(listener);
         return 1;
     }
+    int control[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, control)) {
+        close(listener);
+        if (!tcp)
+            unlink(label);
+        return 1;
+    }
+    Backend sessions[CONNECTIONS] = {0};
     fprintf(stderr, "Tuplephant listening on %s\n", label);
     while (!stopping) {
+        int ready = poll_clients(listener, control[0], sessions);
+        if (!ready || (ready < 0 && errno == EINTR))
+            continue;
+        if (ready < 0)
+            break;
         int fd = accept(listener, NULL, NULL);
         if (fd < 0) {
             if (errno == EINTR)
@@ -448,13 +535,25 @@ static int accept_clients(const char *path, int listener, const char *label, SSL
             perror("accept");
             break;
         }
+        int slot = 0;
+        while (slot < CONNECTIONS && sessions[slot].pid)
+            slot++;
+        uint32_t key;
+        if (slot == CONNECTIONS || RAND_bytes((unsigned char *)&key, sizeof key) != 1) {
+            close(fd);
+            continue;
+        }
         pid_t pid = fork();
         if (pid == 0) {
             close(listener);
+            close(control[0]);
+            struct sigaction cancel_action = {.sa_handler = request_cancel};
+            sigemptyset(&cancel_action.sa_mask);
+            sigaction(SIGUSR1, &cancel_action, NULL);
             signal(SIGINT, SIG_DFL);
             signal(SIGTERM, SIG_DFL);
             DB *db = calloc(1, sizeof *db);
-            Wire wire = {.socket = fd, .context = context};
+            Wire wire = {.socket = fd, .context = context, .control = control[1], .secret = key};
             FILE *out = wire_output(&wire);
             if (!db || !out)
                 _exit(1);
@@ -468,8 +567,12 @@ static int accept_clients(const char *path, int listener, const char *label, SSL
         }
         if (pid < 0)
             perror("fork");
+        else
+            sessions[slot] = (Backend){pid, key};
         close(fd);
     }
+    close(control[0]);
+    close(control[1]);
     close(listener);
     if (!tcp)
         unlink(label);

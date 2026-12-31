@@ -128,6 +128,12 @@ PGSSLMODE=verify-full PGSSLROOTCERT=/path/to/server.crt psql -X -h 127.0.0.1 -p 
 - Execute 可分批读取结果。第一次有行数限制的执行将结果存入临时文件，后续请求从上次位置继续，写操作仅执行一次。跨 Sync 保留 portal 时需要显式事务。提交或回滚会关闭 portal，命名语句保留到 Close 或断开连接。
 - 兼容范围以 `spec/libpq.py` 和 `spec/server_spec.rb` 中的实际客户端和消息测试为准。依赖完整 PostgreSQL 类型、系统目录、扩展插件或复制协议的客户端可能无法使用。
 
+## 会话与取消
+
+启动响应提供 BackendKeyData 和常用 ParameterStatus。支持查询 `version()`、`pg_backend_pid()`、`current_user`、`current_database()`，以及 `SHOW transaction_isolation`、`SHOW transaction_read_only` 和 `SHOW application_name`。使用 `BEGIN READ ONLY` 或 `START TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY` 可限制当前事务。数据库名仅表示客户端请求的名称，服务绑定的文件在启动时选定。
+
+每个监听进程最多同时管理 128 个连接。客户端可以通过独立连接发送 PostgreSQL v3 CancelRequest，取消扫描或正在等待行锁的语句。监听进程会同时核对后端进程号和随机取消密钥，只有自己的子进程能收到取消信号。为兼容经典 libpq，单独的取消报文也允许通过未加密的本机连接发送，不包含角色口令。取消是尽力而为，已完成的提交不会被撤销。收到 57014 后，显式事务需先回滚或回到保存点。
+
 ## CSV 交换
 
 ```sh

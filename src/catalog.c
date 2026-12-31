@@ -81,6 +81,39 @@ void show_catalog(Parser *p) {
         o.row(o.context, 6, v);
         return;
     }
+    const char *name = p->token;
+    const char *setting = NULL;
+    char timeout[32];
+    if (take(p, "transaction_isolation"))
+        setting = db->isolation == READ_COMMITTED    ? "read committed"
+                  : db->isolation == REPEATABLE_READ ? "repeatable read"
+                                                     : "serializable";
+    else if (take(p, "default_transaction_isolation"))
+        setting = "serializable";
+    else if (take(p, "transaction_read_only"))
+        setting = db->readonly || db->tx_readonly ? "on" : "off";
+    else if (take(p, "server_version"))
+        setting = TUPLEPHANT_VERSION " (Tuplephant)";
+    else if (take(p, "client_encoding") || take(p, "server_encoding"))
+        setting = "UTF8";
+    else if (take(p, "timezone"))
+        setting = "UTC";
+    else if (take(p, "standard_conforming_strings") || take(p, "integer_datetimes"))
+        setting = "on";
+    else if (take(p, "application_name"))
+        setting = db->application;
+    else if (take(p, "lock_timeout")) {
+        snprintf(timeout, sizeof timeout, "%u%s", db->lock_timeout, db->lock_timeout ? "ms" : "");
+        setting = timeout;
+    }
+    if (setting) {
+        finish(p);
+        Type type = TEXT;
+        Value v = text(setting);
+        o.columns(o.context, 1, &name, &type);
+        o.row(o.context, 1, &v);
+        return;
+    }
     bool list = take(p, "indexes");
     if (!list)
         need(p, "tables");
