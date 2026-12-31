@@ -142,7 +142,7 @@ static Type type_of(unsigned oid) {
         return NIL;
     }
 }
-static unsigned pg_type(Type type) {
+unsigned pg_type(Type type) {
     return type == BOOLEAN ? 16 : type == INTEGER ? 20 : type == REAL ? 701 : 25;
 }
 
@@ -228,7 +228,7 @@ static bool formats(Cursor *c, bool *binary, unsigned n) {
             binary[i] = binary[0];
     return !c->bad;
 }
-static bool binary_value(Value *v, unsigned oid, const char *bytes, unsigned len) {
+bool binary_value(Value *v, unsigned oid, const char *bytes, unsigned len) {
     Type type = type_of(oid);
     unsigned width = oid == 16 ? 1 : oid == 21 ? 2 : oid == 23 || oid == 700 ? 4 : 8;
     if (len != width)
@@ -326,7 +326,7 @@ static void check_fields(void *ctx, int n, const char **names, Type *types) {
 }
 static void emit_row(void *ctx, int n, const Value *values) {
     Response *r = ctx;
-    pg_row(r->dest, n, values, r->portal->format);
+    pg_row(r->dest, 'D', n, values, r->portal->format);
     if (ferror(r->dest))
         fail(r->db, "portal output failed");
     if (r->portal->spool)

@@ -134,6 +134,25 @@ PGSSLMODE=verify-full PGSSLROOTCERT=/path/to/server.crt psql -X -h 127.0.0.1 -p 
 
 每个监听进程最多同时管理 128 个连接。客户端可以通过独立连接发送 PostgreSQL v3 CancelRequest，取消扫描或正在等待行锁的语句。监听进程会同时核对后端进程号和随机取消密钥，只有自己的子进程能收到取消信号。为兼容经典 libpq，单独的取消报文也允许通过未加密的本机连接发送，不包含角色口令。取消是尽力而为，已完成的提交不会被撤销。收到 57014 后，显式事务需先回滚或回到保存点。
 
+## 用 PostgreSQL 客户端批量传输
+
+连接上面示例的私有套接字后，可在 psql 中将 users 表复制到一个新表。请选用尚不存在的本地文件名，导出会覆盖同名文件。
+
+~~~sql
+\copy users TO 'users-local.csv' WITH (FORMAT csv, HEADER true)
+CREATE TABLE users_copy (id INT PRIMARY KEY, name TEXT NOT NULL);
+\copy users_copy FROM 'users-local.csv' WITH (FORMAT csv, HEADER true)
+SELECT * FROM users_copy ORDER BY id;
+~~~
+
+psql 负责打开客户端文件，向服务器发送 COPY 表名 TO STDOUT 或 COPY 表名 FROM STDIN。服务器按表定义的顺序处理所有列，不接受服务器文件路径、外部程序、列子集或子查询。reader 和只读事务只允许导出。
+
+- 默认文本格式用制表符分列，用 `\N` 表示 NULL。反斜线、制表符和换行分别写作 `\\`、`\t` 和 `\n`。
+- WITH (FORMAT csv, HEADER true) 启用 CSV 和首行列名检查。省略 HEADER 时直接传输数据行。引号和空值规则见下节。
+- WITH (FORMAT binary) 使用 PostgreSQL 二进制流的标准头和结束标记，标志及扩展长度为零。整数、浮点数、布尔值分别采用 int8、float8、bool 编码，文本按原始字节传输，接收表应使用相同的列类型。
+
+导入将分片写入临时文件，单次最多 128 MiB，每条协议消息仍有 1 MiB 上限。收到 CopyDone 后才逐行校验。客户端发送 CopyFail、字段损坏或违反约束都会撤销本次导入。可以在显式事务中用保存点恢复。导出按当前快照逐行发送。
+
 ## CSV 交换
 
 ```sh

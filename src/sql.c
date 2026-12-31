@@ -388,6 +388,8 @@ static void describe_command(Parser *p) {
         modify(p, true);
     else if (take(p, "delete"))
         modify(p, false);
+    else if (take(p, "copy"))
+        copy_command(p);
     else if (take(p, "describe"))
         describe_table(p);
     else if (take(p, "show"))
@@ -539,8 +541,8 @@ static void execute(Parser *p) {
         strcpy(db->tag, mark ? "SAVEPOINT" : "RELEASE");
         return;
     }
-    if (strcmp(p->token, "describe") && strcmp(p->token, "select") && strcmp(p->token, "show") &&
-        strcmp(p->token, "explain")) {
+    if (strcmp(p->token, "copy") && strcmp(p->token, "describe") && strcmp(p->token, "select") &&
+        strcmp(p->token, "show") && strcmp(p->token, "explain")) {
         if (db->readonly || db->tx_readonly)
             fail(db, "read-only role");
     }
@@ -576,6 +578,8 @@ static void execute(Parser *p) {
         modify(p, false);
     else if (take(p, "show"))
         show_catalog(p);
+    else if (take(p, "copy"))
+        copy_command(p);
     else if (take(p, "describe"))
         describe_table(p);
     else if (take(p, "select"))
@@ -596,6 +600,8 @@ static void execute(Parser *p) {
 
 const char *sqlstate(const DB *db) {
     const char *msg = db->error;
+    if (strstr(msg, "invalid COPY"))
+        return "22P04";
     if (strstr(msg, "query cancelled"))
         return "57014";
     if (strstr(msg, "serialization conflict"))

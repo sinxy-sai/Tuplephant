@@ -3,14 +3,11 @@
 ## 1.1.0 开发中
 
 - 增加行版本链、读已提交隔离、快照刷新、跨表写集合并和版本链校验。旧文件可读，新格式 MDB3 用于所有新提交和快照，升级后不能再用旧程序写入。
-
 - 加入跨进程共享与排他行锁、等待超时、死锁检测、保存点锁回退以及 FOR UPDATE、FOR SHARE、NOWAIT 和 SKIP LOCKED。
-
 - TCP 要求 TLS 1.2 或以上版本，支持 SSLRequest、直接 TLS 和可选客户端证书验证。编译新增 OpenSSL 依赖。
-
 - 扩展查询加入独立 Describe、二进制参数与结果、多命名 portal、分批 Execute 和 Sync 事务边界。
-
 - 增加会话参数、只读事务、BackendKeyData 与 CancelRequest。客户端可以中断长查询和锁等待。
+- PostgreSQL COPY 支持文本、CSV 和二进制表数据流，导入支持分片、取消、约束检查和保存点回滚。
 
 ## 1.0.0
 

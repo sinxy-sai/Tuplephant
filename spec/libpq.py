@@ -40,6 +40,63 @@ def check(client, result, expected=1, first=None):
         clear(result)
 
 
+def test_copy(w, r):
+    put = api("PQputCopyData", integer, ptr, string, integer)
+    end = api("PQputCopyEnd", integer, ptr, string)
+    get = api("PQgetCopyData", integer, ptr, c.POINTER(ptr), integer)
+    release = api("PQfreemem", None, ptr)
+    result = api("PQgetResult", ptr, ptr)
+
+    def upload(sql, payload, expected=1, abort=None, extended=False):
+        start = (params(w, sql, 0, None, None, None, None, 0)
+                 if extended else execute(w, sql))
+        check(w, start, 4)
+        for off in range(0, len(payload), 7):
+            part = payload[off:off + 7]
+            assert put(w, part, len(part)) == 1, error(w)
+        assert end(w, abort) == 1, error(w)
+        check(w, result(w), expected)
+        assert not result(w), error(w)
+
+    def download(sql):
+        check(r, execute(r, sql), 3)
+        out = bytearray()
+        buf = ptr()
+        while True:
+            length = get(r, c.byref(buf), 0)
+            if length == -1:
+                break
+            assert length > 0, error(r)
+            out.extend(c.string_at(buf, length))
+            release(buf)
+        check(r, result(r))
+        assert not result(r), error(r)
+        return bytes(out)
+
+    for name in (b"bulk", b"replica"):
+        check(w, execute(w, b"CREATE TABLE " + name + b"(id INT PRIMARY KEY,n TEXT,x REAL,b BOOL)"))
+    rows = b'id,n,x,b\n1,"a""b,\nc",1.25,true\n2,"",,false\n3,,,true\n'
+    upload(b"COPY bulk FROM STDIN WITH (FORMAT CSV, HEADER true)", rows)
+    assert download(b"COPY bulk TO STDOUT CSV HEADER") == rows
+    text = b'4\tline\\tbreak\\n\\\\N\t-2.5\t\\N\n'
+    upload(b"COPY bulk FROM STDIN", text, extended=True)
+    expected = b'1\ta"b,\\nc\t1.25\ttrue\n2\t\t\\N\tfalse\n3\t\\N\t\\N\ttrue\n' + text
+    assert download(b"COPY bulk TO STDOUT") == expected
+    binary = download(b"COPY bulk TO STDOUT (FORMAT binary)")
+    assert binary.startswith(b"PGCOPY\n\xff\r\n\0" + bytes(8) + struct.pack("!hIq", 4, 8, 1))
+    assert binary.endswith(b"\xff\xff")
+    feed = b"COPY replica FROM STDIN (FORMAT binary)"
+    upload(feed, binary[:-1], 7)
+    upload(feed, binary + b"trailing", 7)
+    upload(feed, binary)
+    assert download(b"COPY replica TO STDOUT") == expected
+    upload(b"COPY bulk FROM STDIN", b"5\tabc\t2\tt\n1\tdup\t3\tt\n", 7)
+    upload(b"COPY bulk FROM STDIN", b"5\txyz\t4\tf\n", 7, b"client abort")
+    check(r, execute(r, b"COPY bulk FROM STDIN"), 7)
+    check(w, execute(w, b"COPY bulk TO '/tmp/file'"), 7)
+    assert download(b"COPY bulk TO STDOUT") == expected
+
+
 def test(port, passwords, root):
     def login(user, password):
         return connect(f"host=127.0.0.1 port={port} user={user} password={password} "
@@ -53,6 +110,7 @@ def test(port, passwords, root):
         assert api("PQsslInUse",integer,ptr)(w)==1
         assert status(w) == 0 and status(r) == 0, (error(w), error(r))
         check(w, execute(w, b"CREATE TABLE t(id INT PRIMARY KEY, v TEXT);"))
+        test_copy(w, r)
         payload = b"It's $1; DROP TABLE t; --"
         args = (string * 2)(b"1", payload)
         check(w, params(w, b"INSERT INTO t VALUES ($1,$2) RETURNING v", 2, None,
@@ -130,4 +188,4 @@ if __name__ == "__main__":
         env.update(TUPLEPHANT_TLS_CERT=root,TUPLEPHANT_TLS_KEY=key)
         with server(directory, env) as port:
             test(port, passwords, root)
-        print("libpq verify-full TLS, prepared queries and read-only roles passed")
+        print("libpq verify-full TLS, COPY, prepared queries and read-only roles passed")

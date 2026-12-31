@@ -61,10 +61,10 @@ void rewind_memory(DB *db, Mark mark) {
     }
 }
 void release_all(DB *db) {
-    rewind_memory(db, (Mark){0});
     if (db->spool)
         fclose(db->spool);
     db->spool = NULL;
+    rewind_memory(db, (Mark){0});
 }
 
 // A transaction is a header, N (logical page number, full page image) pairs,

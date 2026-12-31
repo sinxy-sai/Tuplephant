@@ -3,7 +3,7 @@
 #include <openssl/ssl.h>
 #include <stdbool.h>
 #include <stdio.h>
-typedef struct {
+typedef struct Wire {
     int socket, control;
     unsigned int secret;
     SSL_CTX *context;
