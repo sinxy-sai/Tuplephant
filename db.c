@@ -9,21 +9,21 @@
 static const char *const sql_prompt = "tuplephant> ";
 
 static void usage(FILE *out, const char *program) {
-    fprintf(out,
-            "Tuplephant — a single-node relational database\n\n"
-            "Usage:\n"
-            "  %s --sql DATABASE            Run SQL interactively or from stdin\n"
-            "  %s --listen DATABASE PORT    Listen on authenticated loopback TCP\n"
-            "  %s --serve DATABASE DIR      Listen on a private Unix socket\n"
-            "  %s --check DATABASE          Verify the committed file without writing\n"
-            "  %s --checkpoint DATABASE     Compact the committed log in place\n"
-            "  %s --import-csv FILE TABLE   Import CSV with header from stdin\n"
-            "  %s --export-csv FILE TABLE   Export CSV with header to stdout\n"
-            "  %s --backup SOURCE NEW_FILE  Copy a committed snapshot\n"
-            "  %s --export-legacy DATABASE  Write legacy rows to stdout as SQL\n"
-            "  %s DATABASE                  Detect SQL or legacy format\n",
-            program, program, program, program, program, program, program, program, program,
-            program);
+    fprintf(
+        out,
+        "Tuplephant — a single-node relational database\n\n"
+        "Usage:\n"
+        "  %s --sql DATABASE            Run SQL interactively or from stdin\n"
+        "  %s --listen DATABASE PORT    Listen on loopback TCP with TLS and role authentication\n"
+        "  %s --serve DATABASE DIR      Listen on a private Unix socket\n"
+        "  %s --check DATABASE          Verify the committed file without writing\n"
+        "  %s --checkpoint DATABASE     Compact the committed log in place\n"
+        "  %s --import-csv FILE TABLE   Import CSV with header from stdin\n"
+        "  %s --export-csv FILE TABLE   Export CSV with header to stdout\n"
+        "  %s --backup SOURCE NEW_FILE  Copy a committed snapshot\n"
+        "  %s --export-legacy DATABASE  Write legacy rows to stdout as SQL\n"
+        "  %s DATABASE                  Detect SQL or legacy format\n",
+        program, program, program, program, program, program, program, program, program, program);
 }
 
 static void headings(void *ctx, int n, const char **names, Type *types) {

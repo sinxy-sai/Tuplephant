@@ -25,7 +25,7 @@ Tuplephant 把表、索引和事务日志保存在一个文件里。你可以直
 
 ## 运行第一个示例
 
-在 Linux 或 WSL 2 上准备好 GCC 和 GNU Make。Ubuntu 用户可以用 `sudo apt-get install build-essential` 安装编译工具。在仓库根目录执行以下命令，首次运行请使用新的数据库文件。
+在 Linux 或 WSL 2 上准备好 GCC、GNU Make 和 OpenSSL 开发库。Ubuntu 用户可以用 `sudo apt-get install build-essential libssl-dev openssl` 安装编译工具。在仓库根目录执行以下命令，首次运行请使用新的数据库文件。
 
 ```sh
 make
@@ -88,7 +88,7 @@ ROLLBACK;
 | 查询 | 内连接、左连接、去重、分组、`COUNT`、`AVG`、`SUM`、`MIN`、`MAX`、多列排序和分页 |
 | 执行计划 | 增量 B+ 树、复合唯一索引、嵌套循环、哈希连接、单表外部排序、`ANALYZE` 和 `EXPLAIN ANALYZE` |
 | 事务 | 自动提交、行版本链、读已提交、可重复读、串行化、写冲突检测、嵌套保存点、日志恢复和检查点 |
-| 客户端 | 私有 Unix 套接字、带角色认证的本机 TCP、PostgreSQL v3 简单查询和部分预处理语句 |
+| 客户端 | 私有 Unix 套接字、强制 TLS 的本机 TCP、可选双向证书校验、读写角色、PostgreSQL v3 简单查询和部分预处理语句 |
 | 运维 | 表与索引目录、会话统计、只读完整性检查、在线备份和 CSV 导入导出 |
 
 每个文件最多 96 张表，每张表最多 24 列，单条记录须放入一个 4 KiB 页。写事务可能因其他会话提交而需要重试。单条语句的临时内存上限为 128 MiB，事务脏页另计。分组、复杂排序和大批写入仍受内存限制。参见[存储与并发设计](docs/storage.md)。
@@ -120,10 +120,10 @@ ROLLBACK;
 
 ## 开发与测试
 
-编译数据库只需要 C 工具链。测试使用 Ruby、RSpec 和 Python 3，在 Ubuntu 上可以这样运行。
+编译需要 C 工具链和 OpenSSL 1.1.1 或更新的开发库。测试使用 Ruby、RSpec 和 Python 3，在 Ubuntu 上可以这样运行。
 
 ```sh
-sudo apt-get install ruby-full ruby-dev ruby-bundler python3 libpq5
+sudo apt-get install ruby-full ruby-dev ruby-bundler python3 libpq5 libssl-dev openssl
 bundle config set --local path vendor/bundle
 bundle install
 make check

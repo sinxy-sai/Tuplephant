@@ -6,6 +6,8 @@
 
 - 加入跨进程共享与排他行锁、等待超时、死锁检测、保存点锁回退以及 FOR UPDATE、FOR SHARE、NOWAIT 和 SKIP LOCKED。
 
+- TCP 要求 TLS 1.2 或以上版本，支持 SSLRequest、直接 TLS 和可选客户端证书验证。编译新增 OpenSSL 依赖。
+
 ## 1.0.0
 
 - 新增离线只读检查 `--check`，可识别损坏帧、错误的页面引用、堆槽重叠、索引顺序或覆盖不全及约束异常。

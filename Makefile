@@ -7,7 +7,7 @@ SOURCES = db.c $(wildcard src/*.c)
 all: tuplephant db
 
 tuplephant: $(SOURCES) $(wildcard src/*.h)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOURCES) $(LDFLAGS) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOURCES) $(LDFLAGS) -lssl -lcrypto -o $@
 
 # Keep existing scripts and legacy database commands working.
 db: tuplephant
@@ -31,6 +31,7 @@ test-libpq: tuplephant
 check: test
 	python3 spec/compare_sql.py
 	python3 spec/reliability.py
+	timeout 30s python3 spec/tls.py
 	@if python3 -c 'import ctypes; ctypes.CDLL("libpq.so.5")' 2>/dev/null; then $(MAKE) test-libpq; else echo "Skipping libpq integration (libpq.so.5 unavailable)"; fi
 
 sanitize:

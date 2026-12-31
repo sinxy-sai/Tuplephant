@@ -1,3 +1,4 @@
+#include "transport.h"
 #include "tuplephant.h"
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -14,21 +15,9 @@
 // PostgreSQL v3 with text results. Unix access uses directory permissions.
 // Loopback TCP requires an enabled role and a dedicated local password.
 #define MAX_MESSAGE (1024 * 1024)
-static bool receive(int fd, void *buf, size_t n) {
-    while (n) {
-        ssize_t got = read(fd, buf, n);
-        if (got < 0 && errno == EINTR)
-            continue;
-        if (got <= 0)
-            return false;
-        buf = (char *)buf + got;
-        n -= got;
-    }
-    return true;
-}
-static char *packet(int fd, size_t *size) {
+static char *packet(Wire *wire, size_t *size) {
     uint32_t length;
-    if (!receive(fd, &length, 4))
+    if (!receive(wire, &length, 4))
         return NULL;
     length = ntohl(length);
     if (length < 4 || length > MAX_MESSAGE)
@@ -37,7 +26,7 @@ static char *packet(int fd, size_t *size) {
     char *data = malloc(*size + 1);
     if (!data)
         return NULL;
-    if (!receive(fd, data, *size)) {
+    if (!receive(wire, data, *size)) {
         free(data);
         return NULL;
     }
@@ -76,7 +65,7 @@ static void parameter(FILE *out, const char *name, const char *value) {
     string(out, value);
 }
 
-static bool authenticate(DB *db, int fd, FILE *out, char *data, size_t len) {
+static bool authenticate(DB *db, Wire *wire, FILE *out, char *data, size_t len) {
     char *user = NULL, *end = data + len;
     for (char *p = data + 4; p < end && *p;) {
         char *key = p;
@@ -94,28 +83,33 @@ static bool authenticate(DB *db, int fd, FILE *out, char *data, size_t len) {
     message(out, 'R', 4);
     number(out, 3);
     char tag;
-    if (fflush(out) < 0 || !receive(fd, &tag, 1) || tag != 'p')
+    if (fflush(out) < 0 || !receive(wire, &tag, 1) || tag != 'p')
         return false;
     size_t size;
-    char *input = packet(fd, &size);
+    char *input = packet(wire, &size);
     if (!input)
         return false;
     bool valid = password && size == strlen(password) + 1 && !input[size - 1];
     if (valid) {
-        volatile unsigned char diff = 0;
-        for (size_t i = 0; i < size - 1; i++)
-            diff |= input[i] ^ password[i];
-        valid = !diff;
+        valid = CRYPTO_memcmp(input, password, size - 1) == 0;
     }
     explicit_bzero(input, size);
     free(input);
     return valid;
 }
 
-static bool startup(DB *db, int fd, FILE *out, bool tcp) {
+static bool startup(DB *db, Wire *wire, FILE *out, bool tcp) {
+    if (tcp) {
+        unsigned char first;
+        if (recv(wire->socket, &first, 1, MSG_PEEK) != 1)
+            return false;
+        if (first == 0x16 && !secure_channel(wire, true))
+            return false;
+    }
+    bool requested = false;
     for (;;) {
         size_t len;
-        char *data = packet(fd, &len);
+        char *data = packet(wire, &len);
         if (!data)
             return false;
         uint32_t version = 0;
@@ -123,15 +117,25 @@ static bool startup(DB *db, int fd, FILE *out, bool tcp) {
             memcpy(&version, data, 4);
         version = ntohl(version);
         bool valid = len > 4 && !data[len - 1];
-        if (tcp && valid && (version >> 16) == 3 && !authenticate(db, fd, out, data, len)) {
+        if (tcp && !wire->tls && valid && (version >> 16) == 3) {
+            free(data);
+            error_response(out, "28000", "TLS required");
+            return false;
+        }
+        if (tcp && valid && (version >> 16) == 3 && !authenticate(db, wire, out, data, len)) {
             free(data);
             error_response(out, "28P01", "authentication failed");
             return false;
         }
         free(data);
         if (len == 4 && (version == 80877103 || version == 80877104)) {
-            fputc('N', out);
-            if (fflush(out) < 0)
+            if (wire->tls || requested)
+                return false;
+            bool upgrade = tcp && version == 80877103;
+            if (version == 80877103)
+                requested = true;
+            fputc(upgrade ? 'S' : 'N', out);
+            if (fflush(out) < 0 || (upgrade && !secure_channel(wire, false)))
                 return false;
             continue;
         }
@@ -481,7 +485,7 @@ invalid:
     return false;
 }
 
-static void protocol(DB *db, int fd, FILE *out, Protocol *state) {
+static void protocol(DB *db, Wire *wire, FILE *out, Protocol *state) {
     bool ready = true, ignore = false;
     for (;;) {
         if (ready) {
@@ -492,10 +496,10 @@ static void protocol(DB *db, int fd, FILE *out, Protocol *state) {
         if (fflush(out) < 0)
             return;
         char tag;
-        if (!receive(fd, &tag, 1) || tag == 'X')
+        if (!receive(wire, &tag, 1) || tag == 'X')
             return;
         size_t len;
-        char *data = packet(fd, &len);
+        char *data = packet(wire, &len);
         if (!data)
             return;
         if (tag == 'S') {
@@ -512,9 +516,12 @@ static void protocol(DB *db, int fd, FILE *out, Protocol *state) {
     }
 }
 
-static void session(DB *db, const char *path, int fd, FILE *out, bool tcp) {
-    if (!startup(db, fd, out, tcp))
+static void session(DB *db, const char *path, Wire *wire, FILE *out, bool tcp) {
+    // Limit unauthenticated sessions, including stalled TLS handshakes.
+    alarm(15);
+    if (!startup(db, wire, out, tcp))
         return;
+    alarm(0);
     if (setjmp(db->recover)) {
         error_response(out, "58030", db->error);
         return;
@@ -522,7 +529,7 @@ static void session(DB *db, const char *path, int fd, FILE *out, bool tcp) {
     open_store(db, path);
     db->output = (Output){out, columns, row};
     Protocol state = {0};
-    protocol(db, fd, out, &state);
+    protocol(db, wire, out, &state);
     for (unsigned i = 0; i < 16; i++)
         free(state.stmts[i].sql);
     free(state.values);
@@ -551,7 +558,7 @@ static void stop(int sig) {
     stopping = 1;
 }
 
-static int accept_clients(const char *path, int listener, const char *label, bool tcp);
+static int accept_clients(const char *path, int listener, const char *label, SSL_CTX *context);
 int serve(const char *path, const char *dir) {
     struct stat st;
     if (lstat(dir, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
@@ -575,7 +582,7 @@ int serve(const char *path, const char *dir) {
             close(listener);
         return 1;
     }
-    return accept_clients(path, listener, address.sun_path, false);
+    return accept_clients(path, listener, address.sun_path, NULL);
 }
 int listen_tcp(const char *path, const char *port) {
     char *end;
@@ -584,11 +591,16 @@ int listen_tcp(const char *path, const char *port) {
                *reader = getenv("TUPLEPHANT_READER_PASSWORD");
     if (*end || n < 0 || n > 65535 || (!writer && !reader) || (writer && strlen(writer) < 16) ||
         (reader && strlen(reader) < 16) || (reader && writer && !strcmp(reader, writer))) {
-        fprintf(stderr, "Use a valid port and distinct role passwords of at least 16 bytes\\n");
+        fprintf(stderr, "Use a valid port and distinct role passwords of at least 16 bytes\n");
         return 1;
     }
-    if (!verify_store(path))
+    SSL_CTX *ctx = tls_context();
+    if (!ctx)
         return 1;
+    if (!verify_store(path)) {
+        SSL_CTX_free(ctx);
+        return 1;
+    }
     struct sockaddr_in addr = {
         .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons(n)};
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -598,13 +610,17 @@ int listen_tcp(const char *path, const char *port) {
         perror("listen");
         if (fd >= 0)
             close(fd);
+        SSL_CTX_free(ctx);
         return 1;
     }
     char label[48];
     snprintf(label, sizeof label, "127.0.0.1:%u", ntohs(addr.sin_port));
-    return accept_clients(path, fd, label, true);
+    int status = accept_clients(path, fd, label, ctx);
+    SSL_CTX_free(ctx);
+    return status;
 }
-static int accept_clients(const char *path, int listener, const char *label, bool tcp) {
+static int accept_clients(const char *path, int listener, const char *label, SSL_CTX *context) {
+    bool tcp = context != NULL;
     struct sigaction sa = {.sa_handler = stop};
     sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, NULL);
@@ -633,14 +649,16 @@ static int accept_clients(const char *path, int listener, const char *label, boo
             signal(SIGINT, SIG_DFL);
             signal(SIGTERM, SIG_DFL);
             DB *db = calloc(1, sizeof *db);
-            FILE *out = fdopen(fd, "w");
+            Wire wire = {.socket = fd, .context = context};
+            FILE *out = wire_output(&wire);
             if (!db || !out)
                 _exit(1);
             db->store.fd = -1;
-            session(db, path, fd, out, tcp);
+            session(db, path, &wire, out, tcp);
             close_store(db);
             free(db);
             fclose(out);
+            close_channel(&wire);
             _exit(0);
         }
         if (pid < 0)
