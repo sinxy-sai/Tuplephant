@@ -231,14 +231,15 @@ static off_t file_size(DB *db) {
     struct stat st;
     if (fstat(db->store.fd, &st) < 0 || st.st_size < db->store.revision)
         fail(db, "database was truncated");
+    if (!st.st_nlink)
+        fail(db, "database replaced by checkpoint, reconnect");
     return st.st_size;
 }
 
 // Rebuild the logical-to-physical page map from the committed prefix only.
 // Reject damaged complete frames. A torn final append is safe to ignore.
-void refresh(DB *db) {
+static void replay(DB *db) {
     Store *s = &db->store;
-    lock(db, LOCK_SH);
     off_t end = file_size(db);
     // Never treat a small unrelated file as a torn first commit.
     if (!s->revision && end && end < (off_t)sizeof(Header)) {
@@ -282,6 +283,10 @@ void refresh(DB *db) {
         s->revision = pos + sizeof expected;
         s->committed = s->count;
     }
+}
+void refresh(DB *db) {
+    lock(db, LOCK_SH);
+    replay(db);
     lock(db, LOCK_UN);
 }
 
@@ -343,7 +348,33 @@ void commit(DB *db) {
 
 // The source is append-only. Its committed offsets remain valid after
 // refresh releases the shared lock, even if another writer commits.
-static int copy_snapshot(DB *db, const char *source, const char *target, char *temp) {
+// Keep logical IDs stable. Only free pages beyond the last live ID
+// can be omitted. Rebuild links for the remaining reusable pages.
+static void trim_free_pages(DB *db) {
+    Store *s = &db->store;
+    if (!s->count)
+        return;
+    bool *unused = reserve(db, s->count * sizeof *unused);
+    uint32_t id = read_page(db, 0)->catalog.free_head;
+    if (!id)
+        return;
+    while (id) {
+        if (id >= s->count || unused[id])
+            fail(db, "invalid free list");
+        unused[id] = true;
+        id = read_page(db, id)->heap.next;
+    }
+    while (s->count > 1 && unused[s->count - 1])
+        s->count--;
+    for (uint32_t i = 1; i < s->count; i++)
+        if (unused[i]) {
+            edit_page(db, i)->heap.next = id;
+            id = i;
+        }
+    edit_page(db, 0)->catalog.free_head = id;
+}
+
+static int copy_snapshot(DB *db, const char *source, const char *target, char *temp, bool compact) {
     volatile int fd = -1;
     if (setjmp(db->recover)) {
         if (fd >= 0) {
@@ -354,27 +385,46 @@ static int copy_snapshot(DB *db, const char *source, const char *target, char *t
         return 1;
     }
     load_store(db, source, true);
+    struct stat original;
+    if (compact) {
+        // Serialize the final replay and atomic replacement with appends.
+        lock(db, LOCK_EX);
+        replay(db);
+        struct stat named;
+        if (fstat(db->store.fd, &original) || lstat(source, &named) || !S_ISREG(named.st_mode) ||
+            named.st_ino != original.st_ino || named.st_dev != original.st_dev ||
+            original.st_nlink != 1 || original.st_uid != geteuid())
+            fail(db, "checkpoint requires an owned regular file with one link");
+        trim_free_pages(db);
+    }
     if (!db->store.count && file_size(db))
         fail(db, "no complete snapshot");
     fd = mkstemp(temp);
     if (fd < 0)
         fail(db, "cannot create backup: %s", strerror(errno));
+    if (compact &&
+        (fchown(fd, original.st_uid, original.st_gid) || fchmod(fd, original.st_mode & 0777)))
+        fail(db, "cannot preserve database permissions");
     if (db->store.count)
         write_frame(db, fd, 0, db->store.count, true);
     else if (fdatasync(fd) < 0)
         fail(db, "cannot sync empty backup");
-    // Publish a complete file atomically. link never replaces an existing name.
-    if (link(temp, target) < 0)
-        fail(db, "cannot publish backup: %s", strerror(errno));
-    if (unlink(temp) < 0)
-        fail(db, "cannot remove backup staging file");
+    if (compact) {
+        if (fsync(fd) || rename(temp, target))
+            fail(db, "cannot publish checkpoint: %s", strerror(errno));
+    } else {
+        if (link(temp, target) < 0)
+            fail(db, "cannot publish backup: %s", strerror(errno));
+        if (unlink(temp) < 0)
+            fail(db, "cannot remove backup staging file");
+    }
     close(fd);
     fd = -1;
     sync_directory(db, target);
     return 0;
 }
 
-int backup(const char *source, const char *target) {
+static int snapshot(const char *source, const char *target, bool compact) {
     DB *db = calloc(1, sizeof *db);
     char *temp = malloc(strlen(target) + sizeof ".XXXXXX");
     if (!db || !temp) {
@@ -384,9 +434,16 @@ int backup(const char *source, const char *target) {
     }
     db->store.fd = -1;
     sprintf(temp, "%s.XXXXXX", target);
-    int rc = copy_snapshot(db, source, target, temp);
+    int rc = copy_snapshot(db, source, target, temp, compact);
     close_store(db);
     free(db);
     free(temp);
     return rc;
+}
+
+int backup(const char *source, const char *target) {
+    return snapshot(source, target, false);
+}
+int checkpoint(const char *path) {
+    return snapshot(path, path, true);
 }
