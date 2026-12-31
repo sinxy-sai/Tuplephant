@@ -69,6 +69,9 @@ void plan_scan(DB *db, Scan *scan, Expr *where);
 void subquery(Parser *p, Expr *list);
 void describe_table(Parser *p);
 void show_catalog(Parser *p);
+void copy_command(Parser *p);
+void write_delimited(FILE *out, Value v, bool csv);
+size_t read_delimited(DB *db, Table *t, FILE *in, bool csv, bool header);
 void analyze_table(Parser *p);
 void query(Parser *p, int explain);
 #endif

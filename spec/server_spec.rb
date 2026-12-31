@@ -120,6 +120,24 @@ describe 'PostgreSQL simple query protocol' do
     tag + [data.bytesize + 4].pack('N') + data
   end
 
+  it 'rolls back COPY to a savepoint and encodes CopyData frames by row' do
+    execute('CREATE TABLE t(id INT PRIMARY KEY, s TEXT)')
+    server do
+      c = connect
+      query(c, 'BEGIN; SAVEPOINT before_load')
+      c.write(frame('Q', "COPY t FROM STDIN\0") + frame('d', "7\tHi\n") + frame('c'))
+      expect(response(c)).to eq([['G', [0, 2, 0, 0].pack('Cnnn')], ['C', "COPY 1\0"], ['Z', 'T']])
+      result = query(c, 'COPY t TO STDOUT')
+      expect(result.map(&:first)).to eq(%w[H d c C Z])
+      expect(result.assoc('d').last).to eq("7\tHi\n")
+      query(c, 'ROLLBACK TO before_load; COMMIT')
+      expect(query(c, 'COPY t TO STDOUT').assoc('C').last).to eq("COPY 0\0")
+      query(c, 'BEGIN READ ONLY')
+      expect(query(c, 'COPY t FROM STDIN').assoc('E').last).to include('25006')
+      c.close
+    end
+  end
+
   def parse(name, sql)
     frame('P', name + "\0" + sql + "\0" + [0].pack('n'))
   end

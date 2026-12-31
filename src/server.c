@@ -16,10 +16,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-// PostgreSQL v3 with text results. Unix access uses directory permissions.
+// PostgreSQL v3 with text and binary results. Unix access uses directory permissions.
 // Loopback TCP requires an enabled role and a dedicated local password.
 #define MAX_MESSAGE (1024 * 1024)
-static char *packet(Wire *wire, size_t *size) {
+char *packet(Wire *wire, size_t *size) {
     uint32_t length;
     if (!receive(wire, &length, 4))
         return NULL;
@@ -221,7 +221,7 @@ void pg_fields(FILE *out, int n, const char **names, Type *types, const bool *fo
 static void columns(void *ctx, int n, const char **names, Type *types) {
     pg_fields(ctx, n, names, types, NULL);
 }
-void pg_row(FILE *out, int n, const Value *values, const bool *formats) {
+void pg_row(FILE *out, char tag, int n, const Value *values, const bool *formats) {
     uint32_t lengths[MAX_FIELDS] = {0};
     char numbers[MAX_FIELDS][32];
     const char *fields[MAX_FIELDS] = {0};
@@ -254,7 +254,7 @@ void pg_row(FILE *out, int n, const Value *values, const bool *formats) {
         lengths[i] = strlen(fields[i]);
         size += lengths[i];
     }
-    message(out, 'D', size);
+    message(out, tag, size);
     short_int(out, n);
     for (int i = 0; i < n; i++) {
         if (!fields[i])
@@ -268,7 +268,7 @@ void pg_row(FILE *out, int n, const Value *values, const bool *formats) {
 }
 
 static void row(void *ctx, int n, const Value *values) {
-    pg_row(ctx, n, values, NULL);
+    pg_row(ctx, 'D', n, values, NULL);
 }
 static char *skip_trivia(char *s) {
     for (;;) {
@@ -369,6 +369,8 @@ static void session(DB *db, const char *path, Wire *wire, FILE *out, bool tcp) {
         return;
     }
     open_store(db, path);
+    db->wire = wire;
+    db->pg_output = out;
     db->output = (Output){out, columns, row};
     Protocol *state = new_protocol();
     if (!state)

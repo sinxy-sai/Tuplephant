@@ -171,7 +171,8 @@ struct DB {
     Type param_types[MAX_PARAMS];
     Store store;
     bool transaction, failed, locked;
-    FILE *spool;
+    FILE *spool, *pg_output;
+    struct Wire *wire;
     Arena *arena;
     size_t temporary;
     jmp_buf recover;
