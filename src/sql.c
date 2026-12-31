@@ -8,15 +8,29 @@ static void primary(Parser *p, Schema *s, uint32_t mask) {
 }
 static void create(Parser *p) {
     DB *db = p->db;
-    if (take(p, "index")) {
+    bool unique = take(p, "unique");
+    if (unique || take(p, "index")) {
+        if (unique)
+            need(p, "index");
         const char *name = identifier(p);
         need(p, "on");
         Table table = lookup(db, identifier(p));
         need(p, "(");
-        int j = field(db, &table.schema, identifier(p));
+        IndexKey key = {.unique = unique};
+        uint32_t seen = 0;
+        do {
+            if (key.n == sizeof key.fields)
+                fail(db, "too many index columns");
+            int j = field(db, &table.schema, identifier(p));
+            if (seen & (1u << j))
+                fail(db, "duplicate index column");
+            seen |= 1u << j;
+            key.fields[key.n++] = j;
+        } while (take(p, ","));
+
         need(p, ")");
         finish(p);
-        define_index(db, name, &table, j);
+        define_index(db, name, &table, key);
         strcpy(db->tag, "CREATE INDEX");
         return;
     }
@@ -116,6 +130,7 @@ static void insert(Parser *p) {
         for (; n < s->count; n++)
             columns[n] = n;
     need(p, "values");
+    prepare_indexes(db, &table);
     size_t count = 0;
     Scope empty = {0};
     do {
@@ -171,7 +186,16 @@ static void modify(Parser *p, bool update) {
     finish(p);
     predicate(db, &scope, where);
     // Collect targets before changing slots. Each expression sees the old row.
+    prepare_indexes(db, t);
+    bool inplace = update;
+    for (unsigned i = 0; i < s->count; i++) {
+        IndexKey key = s->keys[i];
+        for (unsigned k = 0; k < key.n; k++)
+            if (set[key.fields[k]])
+                inplace = false;
+    }
     Scan scan = {.table = t};
+    plan_scan(db, &scan, where);
     Tid tid;
     Value row[MAX_COLS];
     Change *head = NULL;
@@ -188,11 +212,19 @@ static void modify(Parser *p, bool update) {
                 c->values[i] = set[i] ? evaluate(db, set[i], row) : row[i];
         count++;
     }
-    for (Change *c = head; c; c = c->next)
+    for (Change *c = head; c; c = c->next) {
+        if (inplace && overwrite_row(db, t, c->tid, c->values)) {
+            c->tid.page = 0;
+            continue;
+        }
+        fetch_row(db, t, c->tid, row);
+        index_change(db, t, row, c->tid, false);
         remove_row(db, c->tid);
+    }
     if (update)
         for (Change *c = head; c; c = c->next)
-            insert_row(db, t, c->values);
+            if (c->tid.page)
+                insert_row(db, t, c->values);
     if (count)
         check_constraints(db, *t);
     snprintf(db->tag, sizeof db->tag, "%s %zu", update ? "UPDATE" : "DELETE", count);
@@ -260,7 +292,7 @@ static void execute(Parser *p) {
         if (take(p, "index")) {
             const char *name = identifier(p);
             finish(p);
-            define_index(db, name, NULL, 0);
+            define_index(db, name, NULL, (IndexKey){0});
             strcpy(db->tag, "DROP INDEX");
         } else {
             need(p, "table");
