@@ -39,9 +39,11 @@ describe 'PostgreSQL simple query protocol' do
     client.write([data.bytesize + 4].pack('N') + data)
     frames = response(client)
     expect(frames.first).to eq(['R', [0].pack('N')])
-    params = frames.filter_map { |tag, data| data.split("\0") if tag == 'S' }.to_h
+    params = frames.filter_map { |tag, data| data.split("\0",-1).first(2) if tag == 'S' }.to_h
     expect(params.fetch('server_version')).to include('Tuplephant')
     expect(frames.last).to eq(['Z', 'I'])
+    @keys ||= {}
+    @keys[client] = frames.assoc('K').last.unpack('NN')
     client
   end
 
@@ -193,6 +195,49 @@ describe 'PostgreSQL simple query protocol' do
       end).to eq(%w[1 2 T])
       c.write(fetch('x',0) + frame('S'))
       expect(response(c).map(&:first)).to eq(%w[D C Z])
+      c.close
+    end
+  end
+
+  it 'uses a backend key to cancel only the targeted waiter without closing the session' do
+    execute('CREATE TABLE t(id INT PRIMARY KEY); INSERT INTO t VALUES(1);')
+    server do
+      a,b = connect,connect
+      query(a, 'BEGIN; SELECT id FROM t FOR UPDATE;')
+      query(b, 'SET lock_timeout=2500;')
+      b.write(frame('Q',"DELETE FROM t;\0"))
+      expect(IO.select([b],nil,nil,0.1)).to be_nil
+      pid,key = @keys.fetch(b)
+      [key^1,key].each do |k|
+        UNIXSocket.open(@socket) do |cancel|
+          cancel.write([16,80877102,pid,k].pack('NNNN'))
+          expect(cancel.read).to eq('')
+        end
+        expect(IO.select([b],nil,nil,0.1)).to be_nil if k != key
+      end
+      frames = response(b)
+      expect(frames.assoc('E').last).to include('57014')
+      expect(frames.last).to eq(['Z','I'])
+      expect(query(b,'SELECT COUNT(*) FROM t;').assoc('D').last).to end_with('1')
+      query(a,'ROLLBACK;')
+      a.close
+      b.close
+    end
+  end
+
+  it 'reports session metadata and enforces read-only transactions' do
+    execute('CREATE TABLE t(id INT);')
+    server do
+      c = connect
+      result = query(c,'SELECT current_user,current_database(),pg_backend_pid(),version();')
+      expect(result.assoc('D').last).to include('local','tuplephant',@keys[c].first.to_s,'Tuplephant')
+      query(c,"SET application_name='test';")
+      expect(query(c,'SHOW application_name;').assoc('D').last).to end_with('test')
+      expect(query(c,'START TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY;').last).to eq(['Z','T'])
+      expect(query(c,'SHOW transaction_isolation;').assoc('D').last).to end_with('read committed')
+      expect(query(c,'INSERT INTO t VALUES(1);').assoc('E').last).to include('25006')
+      query(c,'ROLLBACK;')
+      expect(query(c,'INSERT INTO t VALUES(1);').assoc('C').last).to include('INSERT 0 1')
       c.close
     end
   end

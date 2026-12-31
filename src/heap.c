@@ -235,6 +235,7 @@ void peek_row(DB *db, Table *t, Tid tid, Value *out) {
 }
 
 bool scan_next(DB *db, Scan *scan, Value *values, Tid *tid) {
+    check_cancel(db);
     if (scan->root) {
         if (scan->from >= scan->to)
             return false;
@@ -334,6 +335,7 @@ static bool place(DB *db, Table *t, uint32_t id, const unsigned char *buf, size_
 }
 
 void insert_row(DB *db, Table *table, Value *values) {
+    check_cancel(db);
     insert_version(db, table, values, (Version){LOCAL_ROW | ++db->local_id, PENDING | 1, 0});
 }
 void insert_version(DB *db, Table *table, Value *values, Version v) {

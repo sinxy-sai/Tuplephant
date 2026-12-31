@@ -1,5 +1,10 @@
 #include "parser.h"
 #include <string.h>
+volatile sig_atomic_t cancelled;
+void check_cancel(DB *db) {
+    if (cancelled)
+        fail(db, "query cancelled by client");
+}
 
 static void primary(Parser *p, Schema *s, uint32_t mask) {
     if (s->primary)
@@ -368,9 +373,9 @@ static void modify(Parser *p, bool update) {
 // data. Use the SQL binder to resolve parameter types and result schemas.
 static void describe_command(Parser *p) {
     advance(p);
-    p->db->tx_control = !strcmp(p->token, "begin") || !strcmp(p->token, "commit") ||
-                        !strcmp(p->token, "rollback") || !strcmp(p->token, "savepoint") ||
-                        !strcmp(p->token, "release");
+    p->db->tx_control = !strcmp(p->token, "start") || !strcmp(p->token, "begin") ||
+                        !strcmp(p->token, "commit") || !strcmp(p->token, "rollback") ||
+                        !strcmp(p->token, "savepoint") || !strcmp(p->token, "release");
     if (take(p, "select"))
         query(p, false);
     else if (take(p, "explain")) {
@@ -388,8 +393,8 @@ static void describe_command(Parser *p) {
     else if (take(p, "show"))
         show_catalog(p);
     else {
-        const char *commands[] = {"create", "alter",    "drop",      "analyze", "set", "begin",
-                                  "commit", "rollback", "savepoint", "release", NULL};
+        const char *commands[] = {"start", "create", "alter",    "drop",      "analyze", "set",
+                                  "begin", "commit", "rollback", "savepoint", "release", NULL};
         bool valid = p->kind == END || !strcmp(p->token, ";");
         for (int i = 0; commands[i]; i++)
             if (!strcmp(p->token, commands[i]))
@@ -447,6 +452,7 @@ static void execute(Parser *p) {
             strcpy(db->tag, "COMMIT");
         }
         db->ddl = db->failed = db->transaction = false;
+        db->tx_readonly = false;
         db->isolation = SERIALIZABLE;
         return;
     }
@@ -457,8 +463,12 @@ static void execute(Parser *p) {
         refresh(db);
     } else if (db->isolation == READ_COMMITTED)
         refresh_statement(db);
-    if (take(p, "begin")) {
-        take(p, "transaction");
+    bool start = take(p, "start");
+    if (start || take(p, "begin")) {
+        if (start)
+            need(p, "transaction");
+        else
+            take(p, "transaction");
         Isolation level = SERIALIZABLE;
         if (take(p, "isolation")) {
             need(p, "level");
@@ -472,23 +482,45 @@ static void execute(Parser *p) {
             } else
                 need(p, "serializable");
         }
+        bool read_only = false;
+        if (take(p, "read")) {
+            read_only = take(p, "only");
+            if (!read_only)
+                need(p, "write");
+        }
         finish(p);
         if (db->transaction)
             fail(db, "transaction already open");
+        db->tx_readonly = read_only;
         db->transaction = true;
         db->isolation = level;
         strcpy(db->tag, "BEGIN");
         return;
     }
     if (take(p, "set")) {
-        need(p, "lock_timeout");
+        const char *name = identifier(p);
         if (!take(p, "="))
             need(p, "to");
-        int64_t ms = positive(p);
-        if (ms > 3600000)
-            fail(db, "invalid lock timeout");
-        finish(p);
-        db->lock_timeout = ms;
+        const char *value = p->token;
+        if (!strcmp(name, "lock_timeout")) {
+            int64_t ms = positive(p);
+            if (ms > 3600000)
+                fail(db, "invalid lock timeout");
+            finish(p);
+            db->lock_timeout = ms;
+        } else {
+            if (p->kind != WORD && p->kind != STRING)
+                fail(db, "expected setting value");
+            advance(p);
+            finish(p);
+            if (!strcmp(name, "application_name"))
+                snprintf(db->application, sizeof db->application, "%.63s", value);
+            else if (!((!strcmp(name, "client_encoding") &&
+                        (!strcasecmp(value, "UTF8") || !strcasecmp(value, "UTF-8"))) ||
+                       (!strcmp(name, "standard_conforming_strings") && !strcasecmp(value, "on")) ||
+                       (!strcmp(name, "timezone") && !strcasecmp(value, "UTC"))))
+                fail(db, "unsupported session setting");
+        }
         strcpy(db->tag, "SET");
         return;
     }
@@ -509,7 +541,7 @@ static void execute(Parser *p) {
     }
     if (strcmp(p->token, "describe") && strcmp(p->token, "select") && strcmp(p->token, "show") &&
         strcmp(p->token, "explain")) {
-        if (db->readonly)
+        if (db->readonly || db->tx_readonly)
             fail(db, "read-only role");
     }
     bool ddl = !strcmp(p->token, "create") || !strcmp(p->token, "drop") ||
@@ -564,6 +596,8 @@ static void execute(Parser *p) {
 
 const char *sqlstate(const DB *db) {
     const char *msg = db->error;
+    if (strstr(msg, "query cancelled"))
+        return "57014";
     if (strstr(msg, "serialization conflict"))
         return "40001";
     if (strstr(msg, "deadlock detected"))
@@ -591,6 +625,7 @@ const char *sqlstate(const DB *db) {
     return "XX000";
 }
 bool sql(DB *db, const char *source) {
+    cancelled = 0;
     unsigned held = db->held;
     for (volatile int attempt = 0;; attempt++) {
         db->retry = false;

@@ -289,7 +289,7 @@ static void parse_query(Parser *p, Query *q) {
     if (take(p, "for")) {
         if (q->scope.n != 1 || q->aggregate || q->distinct || p->depth)
             fail(db, "locking reads require a plain single-table query");
-        if (db->readonly)
+        if (db->readonly || db->tx_readonly)
             fail(db, "read-only role");
         q->locking = true;
         q->exclusive = take(p, "update");
@@ -518,6 +518,7 @@ static struct Entry *hash_probe(DB *db, Access *path, Table *t, Value key) {
 }
 
 static void join(DB *db, Query *q, int level) {
+    check_cancel(db);
     if (enough(q))
         return;
     if (level == q->scope.n) {

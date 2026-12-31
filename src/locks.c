@@ -34,15 +34,19 @@ static int wait_on(DB *db, struct flock *lock) {
         if (sigaction(SIGALRM, &sa, &previous) || setitimer(ITIMER_REAL, &timer, NULL))
             fail(db, "cannot arm lock timeout");
     }
-    int result;
-    do
+    int result = -1;
+    while (!cancelled && !expired) {
         result = fcntl(db->store.fd, F_SETLKW, lock);
-    while (result < 0 && errno == EINTR && !expired);
+        if (result == 0 || errno != EINTR)
+            break;
+    }
     int error = result < 0 ? errno : 0;
     if (db->lock_timeout) {
         setitimer(ITIMER_REAL, &(struct itimerval){0}, NULL);
         sigaction(SIGALRM, &previous, NULL);
     }
+    if (result < 0)
+        check_cancel(db);
     if (error == EDEADLK)
         fail(db, "deadlock detected, retry transaction");
     if (error && expired)
@@ -51,6 +55,7 @@ static int wait_on(DB *db, struct flock *lock) {
 }
 
 static bool acquire(DB *db, uint64_t id, short type, WaitPolicy policy) {
+    check_cancel(db);
     off_t key = LOCK_BASE + id;
     unsigned *head = &db->buckets[id % BUCKETS];
     short prior = F_UNLCK;
