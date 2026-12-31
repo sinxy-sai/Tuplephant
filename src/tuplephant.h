@@ -152,6 +152,8 @@ typedef enum { KEY_SHARE, ROW_SHARE, NO_KEY_UPDATE, ROW_UPDATE } LockMode;
 void schema_lock(DB *db, bool exclusive, WaitPolicy policy);
 bool row_lock(DB *db, Tid tid, LockMode mode, WaitPolicy policy);
 void unlock_to(DB *db, unsigned depth);
+void retry_locks(DB *db, unsigned depth);
+void finish_retry(DB *db, unsigned depth);
 unsigned saved_locks(DB *db);
 void checkpoint_guard(DB *db);
 const off_t *recheck_locks(DB *db, bool locking_read);

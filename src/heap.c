@@ -158,8 +158,10 @@ void validate_target(DB *db, const off_t *latest, Tid tid) {
     if (v.generation & PENDING)
         return; // A private insert or a prior write already locked by us.
     Version current = version_at(db, read_image(db, latest[tid.page]), tid);
-    if (v.id != current.id || v.generation != current.generation)
+    if (v.id != current.id || v.generation != current.generation) {
+        db->retry = db->isolation == READ_COMMITTED;
         fail(db, "serialization conflict, locked row changed");
+    }
 }
 void check_chain(DB *db, Tid tid) {
     Version v = row_version(db, tid);

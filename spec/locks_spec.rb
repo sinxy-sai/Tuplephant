@@ -119,6 +119,66 @@ describe 'cross-process row locks' do
     expect(execute('SELECT v FROM t WHERE id=1;')).to include('5')
   end
 
+  it 'evaluates assignments against the current row after a lock wait' do
+    session do |a, x, _|
+      session do |b, y, _|
+        begin_session(a, x)
+        begin_session(b, y)
+        a.puts 'UPDATE t SET v=2 WHERE id=1;'
+        expect(x.gets.chomp).to eq('UPDATE 1')
+        b.puts 'UPDATE t SET v=10/v WHERE id=1 RETURNING v; COMMIT;'
+        expect(IO.select([y], nil, nil, 0.08)).to be_nil
+        a.puts 'COMMIT;'
+        expect(x.gets.chomp).to eq('COMMIT')
+        expect(4.times.map { y.gets.chomp }).to eq(['v','5','UPDATE 1','COMMIT'])
+      end
+    end
+  end
+
+  it 'releases obsolete LIMIT targets without losing pre-savepoint locks' do
+    session do |a, x, _|
+      session do |b, y, _|
+        begin_session(a, x)
+        begin_session(b, y)
+        b.puts 'SELECT id FROM t WHERE id=3 FOR SHARE; SAVEPOINT s;'
+        expect(4.times.map { y.gets.chomp }).to include('SAVEPOINT')
+        a.puts 'UPDATE t SET v=2 WHERE id=1;'
+        expect(x.gets.chomp).to eq('UPDATE 1')
+        b.puts 'SELECT id FROM t WHERE v=0 ORDER BY id LIMIT 1 FOR UPDATE;'
+        expect(IO.select([y], nil, nil, 0.08)).to be_nil
+        a.puts 'COMMIT;'
+        expect(x.gets.chomp).to eq('COMMIT')
+        expect(3.times.map { y.gets.chomp }).to eq(['id','2','SELECT 1'])
+        expect(execute('SELECT id FROM t WHERE id=1 FOR UPDATE NOWAIT;')).to include('1')
+        execute('SELECT id FROM t WHERE id=2 FOR UPDATE NOWAIT;', error: 'lock not available')
+        b.puts 'ROLLBACK TO s;'
+        expect(y.gets.chomp).to eq('ROLLBACK')
+        expect(execute('SELECT id FROM t WHERE id=2 FOR UPDATE NOWAIT;')).to include('2')
+        execute('SELECT id FROM t WHERE id=3 FOR UPDATE NOWAIT;', error: 'lock not available')
+      end
+    end
+  end
+
+  it 'serializes four contending writers without starving a waiter' do
+    execute('INSERT INTO t VALUES (4,0),(5,0);')
+    workers = 4.times.map do |i|
+      Thread.new do
+        batch = "BEGIN ISOLATION LEVEL READ COMMITTED;
+                 UPDATE t SET v=v+1 WHERE id=1;
+                 UPDATE t SET v=v+1 WHERE id=#{i+2}; COMMIT;"
+        Open3.capture3('./tuplephant', '--sql', @file,
+                       stdin_data: "SET lock_timeout=5000;" + batch * 40)
+      end
+    end
+    workers.map(&:value).each do |out, err, status|
+      expect(status).to be_success, err
+      expect(out.lines(chomp: true).count('COMMIT')).to eq(40)
+    end
+    expect(execute('SELECT v FROM t ORDER BY id;')).to eq(['v','160','40','40','40','40','SELECT 5'])
+    _, err, status = Open3.capture3('./tuplephant', '--check', @file)
+    expect(status).to be_success, err
+  end
+
   it 'breaks a two-writer deadlock and releases locks on process death' do
     session do |a,x,proc|
       session do |b,y,_|

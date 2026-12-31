@@ -14,6 +14,7 @@ struct LockEvent {
     off_t key;
     unsigned link;
     short type, prior;
+    bool unused;
 };
 static volatile sig_atomic_t expired;
 static void timeout(int sig) {
@@ -63,6 +64,7 @@ static bool acquire(DB *db, uint64_t id, short type, WaitPolicy policy) {
         LockEvent e = db->events[j - 1];
         if (e.key != key)
             continue;
+        db->events[j - 1].unused = false;
         if (e.type == F_WRLCK || type == e.type)
             return true;
         prior = e.type;
@@ -89,17 +91,48 @@ static bool acquire(DB *db, uint64_t id, short type, WaitPolicy policy) {
         if (wait_on(db, &lock) < 0)
             fail(db, "record lock wait failed");
     }
-    db->events[db->held] = (LockEvent){key, *head, type, prior};
+    db->events[db->held] = (LockEvent){key, *head, type, prior, false};
     *head = ++db->held;
     return true;
+}
+static void restore_lock(DB *db, LockEvent e) {
+    struct flock lock = {.l_type = e.prior, .l_whence = SEEK_SET, .l_start = e.key, .l_len = 1};
+    while (fcntl(db->store.fd, F_SETLK, &lock) < 0 && errno == EINTR) {
+    }
 }
 void unlock_to(DB *db, unsigned depth) {
     while (db->held > depth) {
         LockEvent e = db->events[--db->held];
-        struct flock lock = {.l_type = e.prior, .l_whence = SEEK_SET, .l_start = e.key, .l_len = 1};
-        while (fcntl(db->store.fd, F_SETLK, &lock) < 0 && errno == EINTR) {
-        }
+        restore_lock(db, e);
         db->buckets[(e.key - LOCK_BASE) % BUCKETS] = e.link;
+    }
+}
+
+// Keep our place after waiting on a hot row. Dropping the lock between the
+// snapshot refresh and the rescan would let another writer overtake us again.
+// Mark just this statement's acquisitions, preserving prior savepoint depths.
+void retry_locks(DB *db, unsigned depth) {
+    for (unsigned i = depth; i < db->held; i++)
+        db->events[i].unused = true;
+}
+void finish_retry(DB *db, unsigned depth) {
+    unsigned total = db->held;
+    // The new predicate or LIMIT may have chosen different rows. Undo only
+    // unclaimed locks and rebuild the bucket links for this statement.
+    while (db->held > depth) {
+        LockEvent e = db->events[--db->held];
+        if (e.unused)
+            restore_lock(db, e);
+        db->buckets[(e.key - LOCK_BASE) % BUCKETS] = e.link;
+    }
+    for (unsigned i = depth; i < total; i++) {
+        LockEvent e = db->events[i];
+        if (e.unused)
+            continue;
+        unsigned *head = &db->buckets[(e.key - LOCK_BASE) % BUCKETS];
+        e.link = *head;
+        db->events[db->held] = e;
+        *head = ++db->held;
     }
 }
 void schema_lock(DB *db, bool exclusive, WaitPolicy policy) {
