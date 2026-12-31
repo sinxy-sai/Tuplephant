@@ -3,8 +3,8 @@
 import ctypes as c
 import os
 import secrets
-import subprocess
 import tempfile
+from tls import identity, server
 
 pq = c.CDLL("libpq.so.5")
 ptr, string, integer = c.c_void_p, c.c_char_p, c.c_int
@@ -38,16 +38,17 @@ def check(client, result, expected=1, first=None):
         clear(result)
 
 
-def test(port, passwords):
+def test(port, passwords, root):
     def login(user, password):
         return connect(f"host=127.0.0.1 port={port} user={user} password={password} "
-                       "dbname=tuplephant connect_timeout=4 sslmode=disable".encode())
+                       f"dbname=tuplephant connect_timeout=4 sslmode=verify-full sslrootcert={root}".encode())
 
     bad = login("reader", "wrong")
     assert status(bad) != 0 and b"authentication failed" in error(bad), error(bad)
     finish(bad)
     w, r = (login(role, key) for role, key in passwords.items())
     try:
+        assert api("PQsslInUse",integer,ptr)(w)==1
         assert status(w) == 0 and status(r) == 0, (error(w), error(r))
         check(w, execute(w, b"CREATE TABLE t(id INT PRIMARY KEY, v TEXT);"))
         payload = b"It's $1; DROP TABLE t; --"
@@ -72,17 +73,11 @@ def test(port, passwords):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         passwords = {role: secrets.token_hex(16) for role in ("writer", "reader")}
-        env = dict(os.environ)
+        env = {k:v for k,v in os.environ.items() if not k.startswith("TUPLEPHANT_")}
         for role, password in passwords.items():
             env[f"TUPLEPHANT_{role.upper()}_PASSWORD"] = password
-        proc = subprocess.Popen(["./tuplephant", "--listen", directory + "/db", "0"],
-                                stderr=subprocess.PIPE, env=env)
-        try:
-            line = proc.stderr.readline()
-            assert line.startswith(b"Tuplephant listening on 127.0.0.1:"), line
-            test(int(line.split(b":")[-1]), passwords)
-            print("libpq TCP authentication, prepared queries and read-only roles passed")
-        finally:
-            proc.terminate()
-            _, logs = proc.communicate(timeout=5)
-            assert not logs, logs
+        root,key = identity(directory,"server")
+        env.update(TUPLEPHANT_TLS_CERT=root,TUPLEPHANT_TLS_KEY=key)
+        with server(directory, env) as port:
+            test(port, passwords, root)
+        print("libpq verify-full TLS, prepared queries and read-only roles passed")

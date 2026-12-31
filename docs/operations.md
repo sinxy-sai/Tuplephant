@@ -83,6 +83,23 @@ psql -X -h "$HOME/.tuplephant" -p 5432 -d tuplephant -c 'SELECT * FROM repos ORD
 
 ## 本机 TCP 与角色
 
+从 1.1 开发版起，TCP 连接必须使用 TLS 1.2 或更高版本。支持 PostgreSQL SSLRequest 协商和带 postgresql ALPN 的直接 TLS 连接。没有配置证书和私钥时服务拒绝启动。只使用本机私有 Unix 套接字时无需证书。
+
+下面在新的临时目录生成一天有效的本机测试证书。长期使用请将服务器证书链和密钥放在受控路径，并为客户端配置受信任的 CA。不要将私钥提交到仓库。
+
+~~~bash
+tls_dir=$(mktemp -d)
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=localhost' \
+  -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' \
+  -keyout "$tls_dir/server.key" -out "$tls_dir/server.crt"
+chmod 600 "$tls_dir/server.key"
+export TUPLEPHANT_TLS_CERT="$tls_dir/server.crt"
+export TUPLEPHANT_TLS_KEY="$tls_dir/server.key"
+echo "$TUPLEPHANT_TLS_CERT"
+~~~
+
+私钥须为当前用户拥有、其他用户不可访问的 PEM 文件。服务器不会交互式询问私钥口令。设置 TUPLEPHANT_TLS_CA 指向客户端 CA 文件后，服务器还会要求客户端提交受该 CA 信任的有效证书。客户端可用 PGSSLCERT 和 PGSSLKEY 指定自己的证书和密钥。双向证书校验与角色口令同时生效。
+
 `--listen` 只绑定 `127.0.0.1`。writer 可读写，reader 可读取、查看结构和查询计划。只启用设置了密码的角色，至少启用一个。密码至少 16 字节，两个角色必须使用不同密码。以下 Bash 示例仅启用 reader，并避免将口令直接写入命令历史。
 
 ```bash
@@ -94,13 +111,13 @@ psql -X -h "$HOME/.tuplephant" -p 5432 -d tuplephant -c 'SELECT * FROM repos ORD
 )
 ```
 
-在另一终端连接。
+在另一终端将 PGSSLROOTCERT 设为上面输出的证书路径，然后连接。
 
 ```sh
-psql -X -h 127.0.0.1 -p 55432 -U reader -W -d tuplephant -c 'SELECT COUNT(*) FROM stars;'
+PGSSLMODE=verify-full PGSSLROOTCERT=/path/to/server.crt psql -X -h 127.0.0.1 -p 55432 -U reader -W -d tuplephant -c 'SELECT COUNT(*) FROM stars;'
 ```
 
-启用 writer 时以相同方式设置 `TUPLEPHANT_WRITER_PASSWORD`。服务器不提供 TLS，使用本机明文密码消息。请使用专属口令，仅限可信本机环境，不要转发端口。数据库文件本身的权限仍需由操作系统管理。
+启用 writer 时以相同方式设置 `TUPLEPHANT_WRITER_PASSWORD`。服务器仅在 TLS 建立后才请求 PostgreSQL 口令消息。客户端应启用 verify-full 同时验证证书和主机名。请使用专属口令，仅限可信本机环境，不要转发端口。数据库文件本身的权限仍需由操作系统管理。
 
 服务端实现了 PostgreSQL v3 的简单查询和部分扩展查询，单条消息上限为 1 MiB。同一条简单查询消息内的多条 SQL 默认在一个隐式事务中执行。扩展查询支持常用的 `PQexecParams`、`PQprepare`、`PQexecPrepared` 流程，使用文本参数和结果，按 `$1` 到 `$64` 绑定。一个会话最多 16 个语句槽和一个绑定执行上下文。大部分解析与类型检查推迟到执行时。没有二进制参数、分批取行、完整的单独 Describe 流程和 PostgreSQL 的 `pg_catalog`。依赖这些能力的驱动或 psql 元命令可能无法使用。
 
