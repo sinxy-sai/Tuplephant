@@ -119,7 +119,14 @@ PGSSLMODE=verify-full PGSSLROOTCERT=/path/to/server.crt psql -X -h 127.0.0.1 -p 
 
 启用 writer 时以相同方式设置 `TUPLEPHANT_WRITER_PASSWORD`。服务器仅在 TLS 建立后才请求 PostgreSQL 口令消息。客户端应启用 verify-full 同时验证证书和主机名。请使用专属口令，仅限可信本机环境，不要转发端口。数据库文件本身的权限仍需由操作系统管理。
 
-服务端实现了 PostgreSQL v3 的简单查询和部分扩展查询，单条消息上限为 1 MiB。同一条简单查询消息内的多条 SQL 默认在一个隐式事务中执行。扩展查询支持常用的 `PQexecParams`、`PQprepare`、`PQexecPrepared` 流程，使用文本参数和结果，按 `$1` 到 `$64` 绑定。一个会话最多 16 个语句槽和一个绑定执行上下文。大部分解析与类型检查推迟到执行时。没有二进制参数、分批取行、完整的单独 Describe 流程和 PostgreSQL 的 `pg_catalog`。依赖这些能力的驱动或 psql 元命令可能无法使用。
+## PostgreSQL v3 扩展查询
+
+单条消息上限为 1 MiB。同一条简单查询消息内的多条 SQL 默认在一个隐式事务中执行。扩展查询支持 Parse、Bind、Describe、Execute、Close、Flush 和 Sync。未显式开启事务时，多个 Execute 在 Sync 时一并提交。中途出错会回滚这组写入，并跳过后续消息直到收到 Sync。
+
+- 每连接支持 32 个命名语句、32 个命名执行上下文（portal）及各一个未命名槽位。Bind 最多接收 64 个参数。独立 Describe 可查询语句参数与结果类型，或绑定后的结果格式。DDL 等无返回行命令的完整校验留到执行时。
+- 支持文本和二进制参数，类型范围包括布尔、int2、int4、int8、float4、float8 及文本。整数和浮点结果分别按数据库的 64 位类型返回。参数可从列和表达式推断，也可使用类型 OID 或 `$1::bigint` 等标注。未确定的参数按文本处理。
+- Execute 可分批读取结果。第一次有行数限制的执行将结果存入临时文件，后续请求从上次位置继续，写操作仅执行一次。跨 Sync 保留 portal 时需要显式事务。提交或回滚会关闭 portal，命名语句保留到 Close 或断开连接。
+- 兼容范围以 `spec/libpq.py` 和 `spec/server_spec.rb` 中的实际客户端和消息测试为准。依赖完整 PostgreSQL 类型、系统目录、扩展插件或复制协议的客户端可能无法使用。
 
 ## CSV 交换
 

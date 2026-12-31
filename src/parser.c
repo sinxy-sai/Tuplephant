@@ -137,11 +137,18 @@ Expr *expression(Parser *p, int precedence) {
     Expr *e = reserve(db, sizeof *e);
     if (take(p, "$")) {
         int64_t j = positive(p);
-        if (j < 1 || j > db->nparams)
+        if (j < 1 || j > MAX_PARAMS || (!db->describing && j > db->nparams))
             fail(db, "unbound parameter");
-        e->literal = db->params[j - 1];
+        if (j > db->nparams)
+            db->nparams = j;
         e->parameter = true;
-        parameter_type(db, e, db->param_types[j - 1]);
+        e->param_id = j;
+        if (db->describing)
+            e->literal.type = db->param_types[j - 1];
+        else {
+            e->literal = db->params[j - 1];
+            parameter_type(db, e, db->param_types[j - 1]);
+        }
     } else if (take(p, "(")) {
         e = expression(p, 1);
         need(p, ")");
@@ -171,6 +178,30 @@ Expr *expression(Parser *p, int precedence) {
             e->qualifier = e->name;
             e->name = identifier(p);
         }
+    }
+    if (take(p, ":")) {
+        need(p, ":");
+        Type target = NIL;
+        if (take(p, "integer") || take(p, "int") || take(p, "bigint") || take(p, "int8") ||
+            take(p, "int4") || take(p, "int2"))
+            target = INTEGER;
+        else if (take(p, "bool") || take(p, "boolean"))
+            target = BOOLEAN;
+        else if (take(p, "text") || take(p, "varchar"))
+            target = TEXT;
+        else if (take(p, "float8") || take(p, "float4") || take(p, "real"))
+            target = REAL;
+        else if (take(p, "double")) {
+            need(p, "precision");
+            target = REAL;
+        }
+        if (!target || e->op != LITERAL)
+            fail(db, "unsupported cast");
+        e->parameter = true;
+        parameter_type(db, e, target);
+        if (e->literal.type && e->literal.type != target)
+            fail(db, "unsupported cast");
+        e->type = target;
     }
     for (int chain = 0;; chain++) {
         bool negate = precedence <= 3 && take(p, "not");
@@ -248,8 +279,21 @@ static bool compatible(Type a, Type b) {
     return !a || !b || a == b || (number_type(a) && number_type(b));
 }
 void parameter_type(DB *db, Expr *e, Type type) {
-    if (!e || !e->parameter || e->literal.type != TEXT || type == TEXT || !type)
+    if (!e || !e->parameter || !type)
         return;
+    if (db->describing && e->param_id) {
+        Type *t = &db->param_types[e->param_id - 1];
+        if (!*t)
+            *t = type;
+        if (*t != type && !compatible(*t, type))
+            fail(db, "inconsistent parameter type");
+        e->type = e->literal.type = *t;
+        return;
+    }
+    if (e->literal.type != TEXT || type == TEXT)
+        return;
+    if (e->param_id && db->param_types[e->param_id - 1] == TEXT)
+        fail(db, "inconsistent parameter type");
     const char *s = e->literal.text;
     char *end = NULL;
     Value v = {.type = type};
@@ -273,20 +317,30 @@ void parameter_type(DB *db, Expr *e, Type type) {
 Type bind_expr(DB *db, Scope *scope, Expr *e) {
     if (!e)
         return NIL;
-    if (e->op == LITERAL)
+    if (e->op == LITERAL) {
+        if (e->param_id && db->param_types[e->param_id - 1])
+            return e->type = db->param_types[e->param_id - 1];
+        if (!e->literal.type && e->type)
+            return e->type;
         return e->type = e->literal.type;
+    }
     if (e->op == FIELD)
         return e->type = resolve(db, scope, e);
     Type a = bind_expr(db, scope, e->left), b = bind_expr(db, scope, e->right);
     if (e->op >= ADD && e->op <= LE) {
-        if (a == TEXT && b && b != TEXT)
+        if ((!a || a == TEXT) && b)
             parameter_type(db, e->left, b);
-        if (b == TEXT && a && a != TEXT)
+        if ((!b || b == TEXT) && a)
             parameter_type(db, e->right, a);
         if (e->left)
             a = e->left->type;
         if (e->right)
             b = e->right->type;
+    }
+    if (e->op == LIKE || e->op == AND || e->op == OR || e->op == NOT) {
+        Type want = e->op == LIKE ? TEXT : BOOLEAN;
+        parameter_type(db, e->left, want);
+        parameter_type(db, e->right, want);
     }
     Type expected = INTEGER;
     if (e->op == IS_NULL || e->op == IS_NOT_NULL)
@@ -324,6 +378,7 @@ Type bind_expr(DB *db, Scope *scope, Expr *e) {
     return e->type = expected;
 }
 void predicate(DB *db, Scope *scope, Expr *e) {
+    parameter_type(db, e, BOOLEAN);
     Type t = bind_expr(db, scope, e);
     if (t && t != BOOLEAN)
         fail(db, "expected boolean predicate");

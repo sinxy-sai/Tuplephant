@@ -3,6 +3,7 @@
 import ctypes as c
 import os
 import secrets
+import struct
 import tempfile
 from tls import identity, server
 
@@ -56,9 +57,37 @@ def test(port, passwords, root):
         check(w, params(w, b"INSERT INTO t VALUES ($1,$2) RETURNING v", 2, None,
                         args, None, None, 0), 2, payload)
         check(w, prepare(w, b"lookup", b"SELECT v FROM t WHERE id=$1", 1, None))
+        describe = api("PQdescribePrepared", ptr, ptr, string)
+        meta = describe(w, b"lookup")
+        try:
+            assert result_status(meta) == 1, error(w)
+            assert api("PQnparams", integer, ptr)(meta) == 1
+            assert api("PQparamtype", c.c_uint, ptr, integer)(meta, 0) == 20
+            assert api("PQnfields", integer, ptr)(meta) == 1
+            assert api("PQftype", c.c_uint, ptr, integer)(meta, 0) == 25
+        finally:
+            clear(meta)
         for _ in range(2):
             check(w, prepared(w, b"lookup", 1, args, None, None, 0), 2, payload)
         check(w, params(w, b"SELECT $1+5", 1, (c.c_uint * 1)(23), args, None, None, 0), 2, b"6")
+        formats = (integer * 6)(1, 1, 1, 1, 0, 1)
+        raw = [struct.pack("!i", -9), struct.pack("!h", -2), struct.pack("!d", 1.5),
+               bytes([1]), b"hello", None]
+        lengths = (integer * 6)(*[len(v or b"") for v in raw])
+        result = params(w, b"SELECT $1,$2,$3,$4,$5,$6", 6,
+                        (c.c_uint * 6)(23,21,701,16,25,20),
+                        (string * 6)(*raw), lengths, formats, 1)
+        try:
+            assert result_status(result) == 2, error(w)
+            binary = c.CFUNCTYPE(ptr, ptr, integer, integer)(("PQgetvalue", pq))
+            length = api("PQgetlength", integer, ptr, integer, integer)
+            for i, want in enumerate([struct.pack("!q", -9), struct.pack("!q", -2), *raw[2:5]]):
+                assert api("PQfformat", integer, ptr, integer)(result, i) == 1
+                assert c.string_at(binary(result, 0, i), length(result, 0, i)) == want
+            assert api("PQgetisnull", integer, ptr, integer, integer)(result, 0, 5)
+        finally:
+            clear(result)
+        check(w, params(w, b"SELECT $1::bigint + 1", 1, None, args, None, None, 0), 2, b"2")
         for sql in (b"UPDATE t SET v='bad'", b"DELETE FROM t", b"ANALYZE t",
                     b"DROP TABLE t", b"INSERT INTO t VALUES (2,NULL)"):
             check(r, execute(r, sql), 7)

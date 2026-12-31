@@ -161,7 +161,7 @@ struct DB {
     bool retry;
     Savepoint *marks;
     size_t saved_bytes;
-    bool ddl, readonly;
+    bool ddl, readonly, describing, tx_control;
     Isolation isolation;
     uint64_t local_id;
     unsigned nparams;
@@ -231,6 +231,7 @@ void insert_row(DB *db, Table *table, Value *values);
 void remove_row(DB *db, Table *t, Tid tid);
 unsigned hash_value(unsigned hash, Value v);
 int compare(Value a, Value b);
+bool describe_sql(DB *db, const char *source);
 bool sql(DB *db, const char *source);
 int export_legacy(const char *path);
 int verify(const char *path);
