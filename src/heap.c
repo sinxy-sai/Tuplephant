@@ -340,7 +340,11 @@ unsigned hash_value(unsigned hash, Value v) {
             hash = hash * 31 + *s;
         return hash;
     }
-    return hash * 31 + (uint64_t)v.number;
+    // Fold the exponent and high mantissa into the bucket number.
+    // Whole-valued doubles often have zeroes in all 32 low bits.
+    uint64_t bits = (v.type == REAL && v.real == 0) ? 0 : (uint64_t)v.number;
+    unsigned h = (unsigned)(bits ^ (bits >> 32));
+    return hash * 31 + (h ^ (h >> 16));
 }
 
 int compare(Value a, Value b) {

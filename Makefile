@@ -30,6 +30,7 @@ test-libpq: tuplephant
 
 check: test
 	python3 spec/compare_sql.py
+	python3 spec/reliability.py
 	@if python3 -c 'import ctypes; ctypes.CDLL("libpq.so.5")' 2>/dev/null; then $(MAKE) test-libpq; else echo "Skipping libpq integration (libpq.so.5 unavailable)"; fi
 
 sanitize:

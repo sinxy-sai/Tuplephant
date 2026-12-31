@@ -2,6 +2,19 @@
 
 以下示例从[快速开始](../README.md#运行第一个示例)生成的 `stars.db` 继续。请在仓库根目录运行命令。
 
+## 从旧版 SQL 文件升级
+
+v1.0 可直接打开早期 `MDB1` 文件，读取旧的有序索引目录。第一次写入对应的表时，会在同一事务里建立 B+ 树。新提交、备份和检查点使用 `MDB2` 帧。旧版程序会拒绝读取新帧。请先停止旧服务，保留一份原文件，再在新路径上升级。以下命令要求 `before-v1.db` 和 `candidate.db` 尚不存在。
+
+```sh
+cp -n stars.db before-v1.db
+./tuplephant --check before-v1.db &&
+./tuplephant --backup before-v1.db candidate.db &&
+./tuplephant --check candidate.db
+```
+
+核对表结构、行数和常用查询后再将服务指向 `candidate.db`。需要回退时使用保留的旧版程序和升级前的原文件。回退不会包含切换后的新写入。不要让两个版本同时写同一数据库。
+
 ## 交互式 SQL 与脚本
 
 ```sh
@@ -11,6 +24,32 @@
 命令行支持跨行 SQL。用分号结束语句，单独输入 `.exit` 或 `\q` 退出。退出时，尚未提交的修改将被丢弃。
 
 也可以通过标准输入运行脚本，例如 `./tuplephant --sql app.db < script.sql`。默认每条语句单独提交。客户端遇到错误会报告原因并继续读取，最终以非零状态退出。需要整批成功或回滚时，用 `BEGIN;` 和 `COMMIT;` 包住整批操作。事务内发生错误后执行 `ROLLBACK;`，此时即使执行 `COMMIT;` 也会回滚。
+
+## 隔离级别和保存点
+
+```sql
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SAVEPOINT before_edit;
+UPDATE users SET name = 'Alicia' WHERE id = 1 RETURNING id, name;
+ROLLBACK TO before_edit;
+RELEASE SAVEPOINT before_edit;
+COMMIT;
+```
+
+默认使用 `SERIALIZABLE`。普通语句失败后，可以回退到已有保存点再继续。若提交时报冲突，请先执行 `ROLLBACK`，再重新读取数据并重试整个事务。服务端的冲突错误使用 SQLSTATE `40001`。两种隔离级别的写入规则见[快照与隔离](storage.md#快照与隔离)。
+
+## 模式和执行计划
+
+```sql
+SHOW TABLES;
+DESCRIBE stars;
+SHOW INDEXES;
+ANALYZE stars;
+EXPLAIN ANALYZE SELECT repo_id FROM stars WHERE user_id = 1;
+SHOW STATS;
+```
+
+批量修改后可以重新运行 `ANALYZE`。它会写入统计信息，需要写权限。`EXPLAIN ANALYZE` 会实际执行 SELECT，输出统计行数和扫描量。`SHOW STATS` 显示本连接快照的页数、已提交日志字节、脏页数、缓存命中和未命中次数及保存点占用。
 
 ## 用 psql 连接
 
@@ -27,17 +66,63 @@ mkdir -p -m 700 "$HOME/.tuplephant"
 psql -X -h "$HOME/.tuplephant" -p 5432 -d tuplephant -c 'SELECT * FROM repos ORDER BY id;'
 ```
 
-服务端启动时选择数据库文件。连接参数中的数据库名和用户名不参与选库或鉴权。`5432` 用于命名 Unix 套接字，服务不会监听 TCP 端口。使用完毕后先退出客户端，再在第一个终端按 Ctrl+C 停止监听。
+每个连接由独立进程处理。`--serve` 只监听私有 Unix 套接字。5432 用于命名套接字，连接参数中的用户名和数据库名不参与鉴权或选库。任何能访问此目录的进程都拥有读写权限。用完后先退出客户端，再按 Ctrl+C 停止服务。
 
-每个客户端连接由独立进程处理。并发事务可以读取各自的快照。如果另一个写事务先提交，当前写事务会收到 SQLSTATE `40001`。执行 `ROLLBACK;` 后，重新读取数据并重试整笔事务。
+## 本机 TCP 与角色
 
-服务端支持 PostgreSQL v3 的 Simple Query 消息和文本结果，消息上限为 1 MiB。同一条消息中的多条 SQL 默认在一个隐式事务内执行，遇错会中止该批次。当前没有实现扩展查询协议、预处理语句、系统目录、密码认证或 TLS。请仅在同一操作系统用户的私有目录中使用。
+`--listen` 只绑定 `127.0.0.1`。writer 可读写，reader 可读取、查看结构和查询计划。只启用设置了密码的角色，至少启用一个。密码至少 16 字节，两个角色必须使用不同密码。以下 Bash 示例仅启用 reader，并避免将口令直接写入命令历史。
+
+```bash
+(
+  unset TUPLEPHANT_WRITER_PASSWORD
+  read -rsp 'Reader password  ' TUPLEPHANT_READER_PASSWORD
+  export TUPLEPHANT_READER_PASSWORD
+  ./tuplephant --listen stars.db 55432
+)
+```
+
+在另一终端连接。
+
+```sh
+psql -X -h 127.0.0.1 -p 55432 -U reader -W -d tuplephant -c 'SELECT COUNT(*) FROM stars;'
+```
+
+启用 writer 时以相同方式设置 `TUPLEPHANT_WRITER_PASSWORD`。服务器不提供 TLS，使用本机明文密码消息。请使用专属口令，仅限可信本机环境，不要转发端口。数据库文件本身的权限仍需由操作系统管理。
+
+服务端实现了 PostgreSQL v3 的简单查询和部分扩展查询，单条消息上限为 1 MiB。同一条简单查询消息内的多条 SQL 默认在一个隐式事务中执行。扩展查询支持常用的 `PQexecParams`、`PQprepare`、`PQexecPrepared` 流程，使用文本参数和结果，按 `$1` 到 `$64` 绑定。一个会话最多 16 个语句槽和一个绑定执行上下文。大部分解析与类型检查推迟到执行时。没有二进制参数、分批取行、完整的单独 Describe 流程和 PostgreSQL 的 `pg_catalog`。依赖这些能力的驱动或 psql 元命令可能无法使用。
+
+## CSV 交换
+
+```sh
+./tuplephant --export-csv stars.db users > users.csv
+./tuplephant --sql import.db <<'SQL'
+CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL);
+SQL
+./tuplephant --import-csv import.db users < users.csv
+./tuplephant --check import.db
+```
+
+目标表须已存在。首行列名和列顺序必须与表定义一致。逗号分隔字段，未加引号的空字段表示 NULL，`""` 表示空字符串。文本中的双引号用两个双引号表示，支持引号内的换行和 CRLF。导入只追加，遇到无效数据或约束冲突会整批回滚。导出按堆顺序读取，不保证排序。重定向会覆盖已有 CSV，请选用新路径。
+
+## 手动检查点
+
+日志大小随提交次数增长。先备份，再在维护窗口执行以下操作，并让已连接的客户端重连。预留至少一份快照的空间。
+
+```sh
+./tuplephant --backup stars.db before-checkpoint.db &&
+./tuplephant --check before-checkpoint.db &&
+./tuplephant --checkpoint stars.db &&
+./tuplephant --check stars.db
+```
+
+检查点会回收历史版本和末尾未使用的页。单条删除语句通常不会立刻缩小文件。若检查发现完整帧校验失败，请保留故障文件并从已验证的备份恢复。
 
 ## 在线备份与恢复
 
 ```sh
 ./tuplephant --backup stars.db stars-snapshot.db
 ./tuplephant --backup stars-snapshot.db restored.db
+./tuplephant --check restored.db
 ./tuplephant --sql restored.db
 ```
 
@@ -53,7 +138,7 @@ SELECT COUNT(*) FROM stars;
 
 ## 迁移旧版单表文件
 
-更名没有改变现有 SQL 数据库的格式，原来的 SQL 文件可以直接打开。只有使用旧版单表 B+ 树文件并希望改用 SQL 时，才需要导出。可以先用 `./tuplephant old.db` 和旧命令查看数据。
+只有使用旧版单表 B+ 树文件并希望改用 SQL 时，才需要导出。可以先用 `./tuplephant old.db` 和旧命令查看数据。
 
 请先备份旧文件，并为导出脚本和目标库选择新路径。
 

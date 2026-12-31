@@ -75,9 +75,6 @@ void analyze_table(Parser *p) {
         s->analyzed++;
         for (unsigned j = 0; j < s->count; j++) {
             unsigned h = hash_value(0, row[j]);
-            if (row[j].type == REAL)
-                h ^= (uint64_t)row[j].number >> 32;
-            h ^= h >> 16;
             unsigned char *bit = &seen[j][h % 1024];
             if (row[j].type && !*bit) {
                 s->cardinality[j]++;

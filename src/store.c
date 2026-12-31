@@ -77,7 +77,13 @@ typedef struct {
     uint32_t id;
     Page page;
 } Record;
-#define FRAME_MAGIC 0x3142444dU
+// Old readers reject new commits before attempting to mutate a tree
+// or a schema whose representation they do not understand.
+#define LEGACY_FRAME 0x3142444dU
+#define FRAME_MAGIC 0x3242444dU
+static bool valid_header(Header h) {
+    return (h.magic == FRAME_MAGIC || h.magic == LEGACY_FRAME) && h.count && h.count == ~h.inverse;
+}
 _Static_assert(sizeof(Record) == 4100 && sizeof(Header) == 12, "unexpected frame layout");
 static uint32_t crc(uint32_t c, const void *bytes, size_t n) {
     const unsigned char *p = bytes;
@@ -265,17 +271,17 @@ static void replay(DB *db, bool rebase) {
     off_t end = file_size(db);
     // Never treat a small unrelated file as a torn first commit.
     if (!s->revision && end && end < (off_t)sizeof(Header)) {
-        uint32_t prefix = 0, magic = FRAME_MAGIC;
+        uint32_t prefix = 0, magic = FRAME_MAGIC, legacy = LEGACY_FRAME;
         size_t n = end < 4 ? end : 4;
         io(db, db->store.fd, false, 0, &prefix, n);
-        if (memcmp(&prefix, &magic, n))
+        if (memcmp(&prefix, &magic, n) && memcmp(&prefix, &legacy, n))
             fail(db, "unrecognized database file");
     }
     while (end - s->revision >= (off_t)sizeof(Header)) {
         off_t pos = s->revision;
         Header header;
         io(db, db->store.fd, false, pos, &header, sizeof header);
-        if (header.magic != FRAME_MAGIC || !header.count || header.count != ~header.inverse)
+        if (!valid_header(header))
             fail(db, "invalid Tuplephant transaction header");
         pos += sizeof header;
         off_t length = (off_t)header.count * sizeof(Record) + sizeof(uint32_t);
@@ -372,9 +378,8 @@ void commit(DB *db) {
         Header next;
         if (end - s->revision >= (off_t)sizeof next) {
             io(db, db->store.fd, false, s->revision, &next, sizeof next);
-            if (next.magic != FRAME_MAGIC || !next.count || next.count != ~next.inverse ||
-                (uint64_t)(end - s->revision) >=
-                    sizeof next + (uint64_t)next.count * sizeof(Record) + 4)
+            if (!valid_header(next) || (uint64_t)(end - s->revision) >=
+                                           sizeof next + (uint64_t)next.count * sizeof(Record) + 4)
                 fail(db, "serialization conflict, retry transaction");
         }
         if (ftruncate(s->fd, s->revision) < 0)

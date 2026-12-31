@@ -3,16 +3,15 @@
 
 // Each internal entry stores the greatest TID (in key order) below it
 // and a rank count. The key itself lives in the heap, including long text.
-#define TREE 0x42545033u
 static void validate(DB *db, const IndexNode *p, unsigned level) {
-    if (p->magic != TREE || p->level != level || level > 12 || p->used > FANOUT ||
+    if (p->magic != TREE_MAGIC || p->level != level || level > 12 || p->used > FANOUT ||
         (level && !p->used))
         fail(db, "invalid index node");
 }
 static uint32_t node(DB *db, unsigned level) {
     uint32_t id = new_page(db);
     IndexNode *p = &edit_page(db, id)->node;
-    p->magic = TREE;
+    p->magic = TREE_MAGIC;
     p->level = level;
     return id;
 }
@@ -169,7 +168,7 @@ void release_index(DB *db, uint32_t root) {
     if (!root)
         return;
     const IndexNode *p = &read_page(db, root)->node;
-    if (p->magic == TREE)
+    if (p->magic == TREE_MAGIC)
         return release_tree(db, root, p->level);
     Directory dir = read_page(db, root)->directory;
     if (dir.count > LEAVES * ENTRIES)
@@ -190,7 +189,7 @@ void prepare_indexes(DB *db, Table *t) {
         if (!key->n)
             *key = (IndexKey){1, c->unique, {i}};
         uint32_t root = s->indexes[i];
-        if (root && read_page(db, root)->node.magic == TREE)
+        if (root && read_page(db, root)->node.magic == TREE_MAGIC)
             continue;
         release_index(db, root);
         s->indexes[i] = root = node(db, 0);
@@ -239,7 +238,7 @@ Tid index_tid(DB *db, uint32_t root, unsigned n) {
     const IndexNode *p = &read_page(db, root)->node;
     if (n >= p->count)
         fail(db, "bad index position");
-    if (p->magic != TREE) {
+    if (p->magic != TREE_MAGIC) {
         if (n >= ENTRIES * LEAVES)
             fail(db, "invalid legacy index");
         uint32_t page = read_page(db, root)->directory.leaves[n / ENTRIES];
