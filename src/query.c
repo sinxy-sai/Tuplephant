@@ -349,6 +349,30 @@ static void project(DB *db, Query *q, bool empty) {
     }
 }
 
+static void range(DB *db, Scan *scan, Access *path, Value *row) {
+    Table *t = scan->table;
+    unsigned from = 0, to = 0;
+    if (path->root) {
+        Value key = evaluate(db, path->probe, row);
+        if (key.type) {
+            to = read_page(db, path->root)->directory.count;
+            if (path->op == EQ || path->op == GT || path->op == GE)
+                from = bound(db, t, path, key, to, path->op == GT);
+            if (path->op == EQ || path->op == LT || path->op == LE)
+                to = bound(db, t, path, key, to, path->op != LT);
+        }
+    }
+    scan->root = path->root;
+    scan->from = from;
+    scan->to = to;
+}
+void plan_scan(DB *db, Scan *scan, Expr *where) {
+    Query *q = reserve(db, sizeof *q);
+    q->scope.sources[0].table = *scan->table;
+    plan(q, 0, where);
+    range(db, scan, &q->path[0], NULL);
+}
+
 static bool enough(Query *q) {
     return !q->distinct && !q->norder && !q->aggregate &&
            q->count >= (uint64_t)q->offset + (uint64_t)q->limit;
@@ -365,27 +389,11 @@ static void join(DB *db, Query *q, int level) {
     Table *t = &src->table;
     Access *path = &q->path[level];
     Value *row = q->row + src->offset;
-    unsigned from = 0, to = 0;
-    if (path->root) {
-        Value key = evaluate(db, path->probe, q->row);
-        if (key.type) {
-            to = read_page(db, path->root)->directory.count;
-            if (path->op == EQ || path->op == GT || path->op == GE)
-                from = bound(db, t, path, key, to, path->op == GT);
-            if (path->op == EQ || path->op == LT || path->op == LE)
-                to = bound(db, t, path, key, to, path->op != LT);
-        }
-    }
     Scan scan = {.table = t};
+    range(db, &scan, path, q->row);
     Tid tid;
     bool found = false;
-    while (!enough(q)) {
-        if (path->root) {
-            if (from >= to)
-                break;
-            index_fetch(db, t, path->root, from++, row);
-        } else if (!scan_next(db, &scan, row, &tid))
-            break;
+    while (!enough(q) && scan_next(db, &scan, row, &tid)) {
         if (!matches(db, path->on, q->row))
             continue;
         found = true;

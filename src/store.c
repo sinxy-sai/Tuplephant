@@ -173,12 +173,25 @@ const Page *read_page(DB *db, uint32_t id) {
         return m.dirty;
     if (!m.offset)
         fail(db, "missing page");
-    size_t slot = id % CACHE_SIZE;
-    if (s->cache[slot].offset != m.offset) {
-        s->cache[slot].offset = 0;
-        io(db, db->store.fd, false, m.offset, &s->cache[slot].data, PAGE_BYTES);
-        s->cache[slot].offset = m.offset;
+    // Clean versions are immutable. The log offset uniquely identifies each
+    // image. Dirty copies live in the private write set and stay pinned.
+    for (unsigned i = 0; i < CACHE_SIZE; i++) {
+        if (s->cache[i].offset == m.offset) {
+            s->cache[i].recent = true;
+            return &s->cache[i].data;
+        }
     }
+    unsigned slot;
+    do {
+        slot = s->hand++ % CACHE_SIZE;
+        if (!s->cache[slot].recent)
+            break;
+        s->cache[slot].recent = false;
+    } while (true);
+    s->cache[slot].offset = 0;
+    io(db, s->fd, false, m.offset, &s->cache[slot].data, PAGE_BYTES);
+    s->cache[slot].offset = m.offset;
+    s->cache[slot].recent = true;
     return &s->cache[slot].data;
 }
 Page *edit_page(DB *db, uint32_t id) {

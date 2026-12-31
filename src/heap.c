@@ -29,6 +29,12 @@ Table table_at(DB *db, uint32_t id) {
         if (!memchr(col->name, 0, NAME_LEN) || !memchr(col->index, 0, NAME_LEN) ||
             col->type < INTEGER || col->type > BOOLEAN)
             fail(db, "invalid column");
+        IndexKey k = s->keys[i];
+        if (k.n > sizeof k.fields || (k.n && k.fields[0] != i))
+            fail(db, "invalid index key");
+        for (unsigned j = 0; j < k.n; j++)
+            if (k.fields[j] >= s->count)
+                fail(db, "invalid index column");
     }
     return t;
 }
@@ -112,7 +118,8 @@ static void set_slot(Page *p, unsigned i, Slot slot) {
     memcpy(p->bytes + directory(i), &slot, sizeof slot);
 }
 
-static void decode(DB *db, const Schema *s, const unsigned char *p, size_t size, Value *out) {
+static void decode(DB *db, const Schema *s, const unsigned char *p, size_t size, Value *out,
+                   bool copy) {
     const unsigned char *end = p + size;
     uint32_t nulls;
     if (size < sizeof nulls)
@@ -129,7 +136,7 @@ static void decode(DB *db, const Schema *s, const unsigned char *p, size_t size,
             if (!z)
                 fail(db, "invalid text field");
             size_t len = z - p + 1;
-            out[i].text = memcpy(reserve(db, len), p, len);
+            out[i].text = copy ? memcpy(reserve(db, len), p, len) : (const char *)p;
             p += len;
         } else {
             if ((size_t)(end - p) < sizeof(int64_t))
@@ -147,10 +154,26 @@ void fetch_row(DB *db, Table *t, Tid tid, Value *out) {
     Slot slot = slot_at(db, p, tid.slot);
     if (!slot.size)
         fail(db, "invalid index reference");
-    decode(db, &t->schema, p->bytes + slot.offset, slot.size, out);
+    decode(db, &t->schema, p->bytes + slot.offset, slot.size, out, true);
+}
+
+// Borrow text from the page only until the next page access.
+void peek_row(DB *db, Table *t, Tid tid, Value *out) {
+    const Page *p = read_page(db, tid.page);
+    Slot slot = slot_at(db, p, tid.slot);
+    if (!slot.size)
+        fail(db, "invalid index reference");
+    decode(db, &t->schema, p->bytes + slot.offset, slot.size, out, false);
 }
 
 bool scan_next(DB *db, Scan *scan, Value *values, Tid *tid) {
+    if (scan->root) {
+        if (scan->from >= scan->to)
+            return false;
+        *tid = index_tid(db, scan->root, scan->from++);
+        fetch_row(db, scan->table, *tid, values);
+        return true;
+    }
     if (!scan->visited) {
         scan->next.page = scan->table->schema.first;
         scan->visited = 1;
@@ -164,7 +187,7 @@ bool scan_next(DB *db, Scan *scan, Value *values, Tid *tid) {
             Slot slot = slot_at(db, p, scan->next.slot++);
             if (!slot.size)
                 continue;
-            decode(db, &scan->table->schema, p->bytes + slot.offset, slot.size, values);
+            decode(db, &scan->table->schema, p->bytes + slot.offset, slot.size, values, true);
             return true;
         }
         scan->next = (Tid){.page = p->heap.next};
@@ -204,7 +227,17 @@ static size_t encode(DB *db, Schema *s, Value *values, unsigned char *buf) {
     return size;
 }
 
-static bool place(DB *db, uint32_t id, const unsigned char *buf, size_t size) {
+bool overwrite_row(DB *db, Table *t, Tid tid, Value *row) {
+    unsigned char bytes[PAGE_BYTES];
+    size_t n = encode(db, &t->schema, row, bytes);
+    Slot slot = slot_at(db, read_page(db, tid.page), tid.slot);
+    if (slot.size != n)
+        return false;
+    memcpy(edit_page(db, tid.page)->bytes + slot.offset, bytes, n);
+    return true;
+}
+
+static bool place(DB *db, uint32_t id, const unsigned char *buf, size_t size, Tid *tid) {
     const Page *p = read_page(db, id);
     if (p->heap.end > PAGE_BYTES || p->heap.end < directory(p->heap.count))
         fail(db, "invalid heap header");
@@ -221,6 +254,7 @@ static bool place(DB *db, uint32_t id, const unsigned char *buf, size_t size) {
     out->heap.end -= size;
     memcpy(out->bytes + out->heap.end, buf, size);
     set_slot(out, i, (Slot){out->heap.end, size});
+    *tid = (Tid){id, i};
     return true;
 }
 
@@ -228,14 +262,15 @@ void insert_row(DB *db, Table *table, Value *values) {
     Schema *s = &table->schema;
     unsigned char buf[PAGE_BYTES];
     size_t size = encode(db, s, values, buf);
-    if (s->last && place(db, s->last, buf, size))
-        return;
+    Tid tid;
+    if (s->last && place(db, s->last, buf, size, &tid))
+        return index_change(db, table, values, tid, true);
     uint32_t id = s->first;
     for (unsigned n = 0; id && id != s->last; n++) {
         if (n >= db->store.count)
             fail(db, "invalid heap chain");
-        if (place(db, id, buf, size))
-            return;
+        if (place(db, id, buf, size, &tid))
+            return index_change(db, table, values, tid, true);
         id = read_page(db, id)->heap.next;
     }
     uint32_t page = new_page(db);
@@ -246,8 +281,9 @@ void insert_row(DB *db, Table *table, Value *values) {
         s->first = page;
     s->last = page;
     edit_page(db, table->id)->schema = *s;
-    if (!place(db, page, buf, size))
+    if (!place(db, page, buf, size, &tid))
         fail(db, "could not store row");
+    index_change(db, table, values, tid, true);
 }
 
 void remove_row(DB *db, Tid tid) {
@@ -328,12 +364,9 @@ static Key **keys(DB *db, Table *t, uint32_t mask) {
 }
 
 void check_constraints(DB *db, Table table) {
-    if (table.schema.primary)
-        keys(db, &table, table.schema.primary);
-    for (unsigned i = 0; i < table.schema.count; i++) {
-        if (table.schema.cols[i].unique && table.schema.primary != (1u << i))
-            keys(db, &table, 1u << i);
-    }
+    uint32_t primary = table.schema.primary;
+    if (primary && (primary & (primary - 1)))
+        keys(db, &table, primary);
     Catalog cat = catalog(db);
     for (unsigned j = 0; j < cat.count; j++) {
         Table t = table_at(db, cat.tables[j]);
@@ -362,5 +395,4 @@ void check_constraints(DB *db, Table table) {
             }
         }
     }
-    rebuild_indexes(db, &table);
 }

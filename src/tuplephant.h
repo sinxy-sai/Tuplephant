@@ -30,10 +30,15 @@ typedef struct {
 } Column;
 
 typedef struct {
+    uint8_t n, unique, fields[8];
+} IndexKey;
+
+typedef struct {
     char name[NAME_LEN];
     uint32_t first, last, count, primary;
     Column cols[MAX_COLS];
     uint32_t indexes[MAX_COLS];
+    IndexKey keys[MAX_COLS];
 } Schema;
 
 typedef struct {
@@ -59,7 +64,17 @@ typedef struct {
     uint32_t count, leaves[LEAVES];
 } Directory;
 
+typedef struct {
+    Tid high;
+    uint32_t child, rows;
+} Branch;
+#define FANOUT 240
+typedef struct {
+    uint32_t count, magic, level, used;
+    Branch items[FANOUT + 1];
+} IndexNode;
 typedef union {
+    IndexNode node;
     Directory directory;
     Tid entries[ENTRIES];
     Catalog catalog;
@@ -78,8 +93,10 @@ typedef struct {
     off_t revision;
     uint32_t count, committed, capacity;
     Mapping *map;
+    unsigned hand;
     struct {
         off_t offset;
+        bool recent;
         Page data;
     } cache[CACHE_SIZE];
 } Store;
@@ -124,7 +141,7 @@ typedef struct {
 typedef struct {
     Table *table;
     Tid next;
-    uint32_t visited;
+    uint32_t visited, root, from, to;
 } Scan;
 
 Table lookup(DB *db, const char *name);
@@ -133,9 +150,13 @@ int field(DB *db, const Schema *schema, const char *name);
 void create_table(DB *db, Schema *s);
 void drop_table(DB *db, Table table);
 void fetch_row(DB *db, Table *t, Tid tid, Value *out);
-void rebuild_indexes(DB *db, Table *t);
+void peek_row(DB *db, Table *t, Tid tid, Value *out);
+void prepare_indexes(DB *db, Table *t);
+void index_change(DB *db, Table *t, Value *row, Tid tid, bool add);
+bool overwrite_row(DB *db, Table *t, Tid tid, Value *row);
+Tid index_tid(DB *db, uint32_t root, unsigned position);
 void release_index(DB *db, uint32_t root);
-void define_index(DB *db, const char *name, Table *table, int column);
+void define_index(DB *db, const char *name, Table *table, IndexKey key);
 void index_fetch(DB *db, Table *t, uint32_t root, unsigned n, Value *row);
 void check_constraints(DB *db, Table table);
 bool scan_next(DB *db, Scan *scan, Value *values, Tid *tid);

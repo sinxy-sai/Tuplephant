@@ -1,21 +1,176 @@
 #include "tuplephant.h"
-#include <stdlib.h>
 #include <string.h>
 
-// A directory points to dense pages of TIDs sorted by a single column.
-// Probe the heap for comparison keys; even large TEXT keys fit this layout.
-typedef struct {
-    Value key;
-    Tid tid;
-} Entry;
-static int by_key(const void *left, const void *right) {
-    const Entry *a = left, *b = right;
-    return compare(a->key, b->key);
+// Each internal entry stores the greatest TID (in key order) below it
+// and a rank count. The key itself lives in the heap, including long text.
+#define TREE 0x42545033u
+static void validate(DB *db, const IndexNode *p, unsigned level) {
+    if (p->magic != TREE || p->level != level || level > 12 || p->used > FANOUT ||
+        (level && !p->used))
+        fail(db, "invalid index node");
+}
+static uint32_t node(DB *db, unsigned level) {
+    uint32_t id = new_page(db);
+    IndexNode *p = &edit_page(db, id)->node;
+    p->magic = TREE;
+    p->level = level;
+    return id;
 }
 
+static Branch summary(DB *db, uint32_t id) {
+    const IndexNode *p = &read_page(db, id)->node;
+    if (!p->used || p->used > FANOUT)
+        fail(db, "bad index child");
+    return (Branch){p->items[p->used - 1].high, id, p->count};
+}
+static void recount(DB *db, IndexNode *p) {
+    p->count = 0;
+    for (unsigned i = 0; i < p->used; i++)
+        if (__builtin_add_overflow(p->count, p->items[i].rows, &p->count))
+            fail(db, "index too large");
+}
+
+typedef struct {
+    Table *t;
+    IndexKey key;
+    Value *row;
+    Tid tid;
+    bool add;
+} Mutation;
+
+static int order(DB *db, Mutation *m, Tid other) {
+    Value v[MAX_COLS];
+    peek_row(db, m->t, other, v);
+    bool unique = m->add && m->key.unique;
+    for (unsigned k = 0; k < m->key.n; k++) {
+        unsigned i = m->key.fields[k];
+        int c = compare(v[i], m->row[i]);
+        if (c)
+            return c;
+        if (!v[i].type)
+            unique = false;
+    }
+    if (unique)
+        fail(db, "duplicate key in %s", m->t->schema.name);
+    if (other.page != m->tid.page)
+        return other.page < m->tid.page ? -1 : 1;
+    return (int)other.slot - m->tid.slot;
+}
+static void erase(IndexNode *p, unsigned i) {
+    p->used--;
+    memmove(p->items + i, p->items + i + 1, (p->used - i) * sizeof(Branch));
+}
+static void append_at(IndexNode *p, unsigned i, Branch b) {
+    memmove(p->items + i + 1, p->items + i, (p->used - i) * sizeof(Branch));
+    p->items[i] = b;
+    p->used++;
+}
+
+// Return the new right sibling on split. Merge adjacent children on
+// deletion if both fit. No live separator ever references a removed row.
+static uint32_t change(DB *db, Mutation *m, uint32_t id, unsigned level) {
+    IndexNode *p = &edit_page(db, id)->node;
+    validate(db, p, level);
+    unsigned lo = 0, hi = p->used;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        if (order(db, m, p->items[mid].high) < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (!level) {
+        if (m->add)
+            append_at(p, lo, (Branch){m->tid, 0, 1});
+        else {
+            if (lo == p->used || order(db, m, p->items[lo].high))
+                fail(db, "missing index entry");
+            erase(p, lo);
+        }
+    } else {
+        if (lo == p->used)
+            lo--;
+        uint32_t child = p->items[lo].child;
+        uint32_t right = change(db, m, child, level - 1);
+        IndexNode *c = &edit_page(db, child)->node;
+        if (!c->used) {
+            recycle_page(db, child);
+            erase(p, lo);
+        } else {
+            p->items[lo] = summary(db, child);
+            if (right)
+                append_at(p, lo + 1, summary(db, right));
+            else if (!m->add && p->used > 1 && c->used < FANOUT / 2) {
+                unsigned j = lo ? lo - 1 : 0;
+                uint32_t a = p->items[j].child, b = p->items[j + 1].child;
+                if (read_page(db, a)->node.used + read_page(db, b)->node.used <= FANOUT) {
+                    IndexNode *x = &edit_page(db, a)->node, *y = &edit_page(db, b)->node;
+                    validate(db, x, level - 1);
+                    validate(db, y, level - 1);
+                    memcpy(x->items + x->used, y->items, y->used * sizeof(Branch));
+                    x->used += y->used;
+                    recount(db, x);
+                    p->items[j] = summary(db, a);
+                    erase(p, j + 1);
+                    recycle_page(db, b);
+                }
+            }
+        }
+    }
+    uint32_t split = 0;
+    if (p->used > FANOUT) {
+        split = node(db, level);
+        IndexNode *r = &edit_page(db, split)->node;
+        r->used = p->used / 2;
+        p->used -= r->used;
+        memcpy(r->items, p->items + p->used, r->used * sizeof(Branch));
+        recount(db, r);
+    }
+    recount(db, p);
+    return split;
+}
+
+static void mutate(DB *db, uint32_t root, Mutation m) {
+    IndexNode *p = &edit_page(db, root)->node;
+    uint32_t split = change(db, &m, root, p->level);
+    if (split) {
+        uint32_t left = node(db, p->level);
+        edit_page(db, left)->node = *p;
+        p->level++;
+        p->used = 2;
+        p->items[0] = summary(db, left);
+        p->items[1] = summary(db, split);
+        recount(db, p);
+    }
+    while (p->level && p->used == 1) {
+        uint32_t child = p->items[0].child;
+        const IndexNode *q = &read_page(db, child)->node;
+        validate(db, q, p->level - 1);
+        *p = *q;
+        recycle_page(db, child);
+    }
+}
+
+void index_change(DB *db, Table *t, Value *row, Tid tid, bool add) {
+    for (unsigned i = 0; i < t->schema.count; i++)
+        if (t->schema.indexes[i])
+            mutate(db, t->schema.indexes[i], (Mutation){t, t->schema.keys[i], row, tid, add});
+}
+
+static void release_tree(DB *db, uint32_t root, unsigned level) {
+    IndexNode p = read_page(db, root)->node;
+    validate(db, &p, level);
+    if (level)
+        for (unsigned i = 0; i < p.used; i++)
+            release_tree(db, p.items[i].child, level - 1);
+    recycle_page(db, root);
+}
 void release_index(DB *db, uint32_t root) {
     if (!root)
         return;
+    const IndexNode *p = &read_page(db, root)->node;
+    if (p->magic == TREE)
+        return release_tree(db, root, p->level);
     Directory dir = read_page(db, root)->directory;
     if (dir.count > LEAVES * ENTRIES)
         fail(db, "invalid index size");
@@ -24,53 +179,31 @@ void release_index(DB *db, uint32_t root) {
     recycle_page(db, root);
 }
 
-static uint32_t build(DB *db, Table *t, int col) {
-    size_t count = 0, cap = 0;
-    Entry *entries = NULL;
-    Scan scan = {.table = t};
-    Value row[MAX_COLS];
-    Tid tid;
-    while (scan_next(db, &scan, row, &tid)) {
-        if (count == LEAVES * ENTRIES)
-            fail(db, "index capacity exceeded");
-        if (count == cap) {
-            cap = cap ? cap * 2 : 128;
-            Entry *tmp = reserve(db, cap * sizeof(Entry));
-            if (entries)
-                memcpy(tmp, entries, count * sizeof(Entry));
-            entries = tmp;
-        }
-        entries[count++] = (Entry){row[col], tid};
-    }
-    if (count)
-        qsort(entries, count, sizeof(Entry), by_key);
-    uint32_t root = new_page(db);
-    Directory *dir = &edit_page(db, root)->directory;
-    dir->count = count;
-    for (size_t i = 0; i < count; i += ENTRIES) {
-        uint32_t leaf = new_page(db);
-        dir->leaves[i / ENTRIES] = leaf;
-        Tid *out = edit_page(db, leaf)->entries;
-        for (size_t j = 0; j < ENTRIES && i + j < count; j++)
-            out[j] = entries[i + j].tid;
-    }
-    return root;
-}
-
-void rebuild_indexes(DB *db, Table *t) {
-    // Rebuild only after constraints pass. The new directory and modified
-    // heap pages share one commit, so readers never mix TIDs across versions.
-    for (unsigned i = 0; i < t->schema.count; i++) {
-        Column *col = &t->schema.cols[i];
-        if (!col->unique && !col->index[0])
+// Lazily upgrade old sorted directories in the first writing transaction.
+void prepare_indexes(DB *db, Table *t) {
+    Schema *s = &t->schema;
+    for (unsigned i = 0; i < s->count; i++) {
+        Column *c = &s->cols[i];
+        if (!c->unique && !c->index[0])
             continue;
-        release_index(db, t->schema.indexes[i]);
-        t->schema.indexes[i] = build(db, t, i);
-        edit_page(db, t->id)->schema.indexes[i] = t->schema.indexes[i];
+        IndexKey *key = &s->keys[i];
+        if (!key->n)
+            *key = (IndexKey){1, c->unique, {i}};
+        uint32_t root = s->indexes[i];
+        if (root && read_page(db, root)->node.magic == TREE)
+            continue;
+        release_index(db, root);
+        s->indexes[i] = root = node(db, 0);
+        Scan scan = {.table = t};
+        Tid tid;
+        Value row[MAX_COLS];
+        while (scan_next(db, &scan, row, &tid))
+            mutate(db, root, (Mutation){t, *key, row, tid, true});
+        edit_page(db, t->id)->schema = *s;
     }
 }
 
-void define_index(DB *db, const char *name, Table *table, int column) {
+void define_index(DB *db, const char *name, Table *table, IndexKey key) {
     Catalog cat = {0};
     if (db->store.count)
         cat = read_page(db, 0)->catalog;
@@ -86,26 +219,46 @@ void define_index(DB *db, const char *name, Table *table, int column) {
             release_index(db, t.schema.indexes[j]);
             Schema *s = &edit_page(db, t.id)->schema;
             s->indexes[j] = 0;
+            s->keys[j] = (IndexKey){0};
             s->cols[j].index[0] = 0;
             return;
         }
     }
     if (!table)
         fail(db, "index not found");
-    Column *col = &table->schema.cols[column];
+    unsigned j = key.fields[0];
+    Column *col = &table->schema.cols[j];
     if (col->index[0] || col->unique)
         fail(db, "column already indexed");
-    uint32_t root = build(db, table, column);
-    Schema *s = &edit_page(db, table->id)->schema;
-    strcpy(s->cols[column].index, name);
-    s->indexes[column] = root;
+    strcpy(col->index, name);
+    table->schema.keys[j] = key;
+    prepare_indexes(db, table);
 }
 
-void index_fetch(DB *db, Table *t, uint32_t root, unsigned n, Value *row) {
-    const Directory *dir = &read_page(db, root)->directory;
-    if (n >= dir->count || n >= ENTRIES * LEAVES)
+Tid index_tid(DB *db, uint32_t root, unsigned n) {
+    const IndexNode *p = &read_page(db, root)->node;
+    if (n >= p->count)
         fail(db, "bad index position");
-    uint32_t page = dir->leaves[n / ENTRIES];
-    Tid tid = read_page(db, page)->entries[n % ENTRIES];
-    fetch_row(db, t, tid, row);
+    if (p->magic != TREE) {
+        if (n >= ENTRIES * LEAVES)
+            fail(db, "invalid legacy index");
+        uint32_t page = read_page(db, root)->directory.leaves[n / ENTRIES];
+        return read_page(db, page)->entries[n % ENTRIES];
+    }
+    unsigned level = p->level;
+    for (;;) {
+        validate(db, p, level);
+        unsigned i = 0;
+        while (i < p->used && n >= p->items[i].rows)
+            n -= p->items[i++].rows;
+        if (i == p->used)
+            fail(db, "bad index rank");
+        if (!level)
+            return p->items[i].high;
+        p = &read_page(db, p->items[i].child)->node;
+        level--;
+    }
+}
+void index_fetch(DB *db, Table *t, uint32_t root, unsigned n, Value *row) {
+    fetch_row(db, t, index_tid(db, root, n), row);
 }
