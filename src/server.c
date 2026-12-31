@@ -105,7 +105,7 @@ static bool startup(int fd, FILE *out) {
     }
     message(out, 'R', 4);
     number(out, 0);
-    parameter(out, "server_version", "0.2 (Tuplephant)");
+    parameter(out, "server_version", TUPLEPHANT_VERSION " (Tuplephant)");
     parameter(out, "client_encoding", "UTF8");
     parameter(out, "server_encoding", "UTF8");
     parameter(out, "standard_conforming_strings", "on");

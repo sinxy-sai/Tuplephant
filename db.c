@@ -136,6 +136,10 @@ static bool legacy_command(const char *line) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--version")) {
+        puts("Tuplephant " TUPLEPHANT_VERSION);
+        return 0;
+    }
     if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
         usage(stdout, argv[0]);
         return 0;

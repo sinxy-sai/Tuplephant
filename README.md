@@ -13,6 +13,7 @@
   <a href="examples/stars.sql">SQL 示例</a> ·
   <a href="docs/operations.md">连接与备份</a> ·
   <a href="docs/storage.md">存储与恢复</a> ·
+  <a href="CHANGELOG.md">版本记录</a> ·
   <a href="LICENSE">MIT 许可</a>
 </p>
 

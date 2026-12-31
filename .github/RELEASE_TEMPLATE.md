@@ -11,7 +11,7 @@ This release was created automatically from the tagged source after the required
 ## Verification
 
 - `make tuplephant`
-- `make test` — passed in GitHub Actions
+- `make check` — passed in GitHub Actions
 
 ## Known limitations
 

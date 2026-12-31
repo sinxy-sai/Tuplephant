@@ -34,7 +34,7 @@ jobs:
           bundle install
 
       - name: Run test suite
-        run: make test
+        run: make check
 
       - name: Generate release notes from template
         env:
@@ -69,7 +69,7 @@ jobs:
             git log --no-merges --reverse --format='- `%h` — %s' "$commit_range"
           } > /tmp/complete-changelog.md
 
-          release_status="Stable / production"
+          release_status="Versioned release / experimental database"
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             release_status="Experimental / non-production"
           fi
