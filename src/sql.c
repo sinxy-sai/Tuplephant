@@ -319,11 +319,17 @@ static void modify(Parser *p, bool update) {
     // Collect targets before changing slots. Each expression sees the old row.
     prepare_indexes(db, t);
     bool inplace = update;
+    LockMode mode = update ? NO_KEY_UPDATE : ROW_UPDATE;
     for (unsigned i = 0; i < s->count; i++) {
+        if (set[i] && (s->cols[i].unique || (s->primary & (1u << i))))
+            mode = ROW_UPDATE;
         IndexKey key = s->keys[i];
         for (unsigned k = 0; k < key.n; k++)
-            if (set[key.fields[k]])
+            if (set[key.fields[k]]) {
                 inplace = false;
+                if (key.unique)
+                    mode = ROW_UPDATE;
+            }
     }
     Scan scan = {.table = t};
     plan_scan(db, &scan, where);
@@ -335,7 +341,7 @@ static void modify(Parser *p, bool update) {
         if (!matches(db, where, row))
             continue;
         Change *c = reserve(db, sizeof *c + s->count * sizeof(Value));
-        row_lock(db, tid, true, WAIT);
+        row_lock(db, tid, mode, WAIT);
         c->tid = tid;
         if (update)
             c->version = next_version(db, tid);

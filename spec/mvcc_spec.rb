@@ -73,9 +73,13 @@ describe 'tuple versions' do
   it 'checks inbound foreign keys when merging with concurrent inserts' do
     execute('CREATE TABLE child(id INT REFERENCES t(id));')
     session do |i,o,_|
-      i.puts 'BEGIN ISOLATION LEVEL REPEATABLE READ; DELETE FROM t WHERE id=1;'
-      expect(2.times.map{ o.gets.chomp }).to eq(['BEGIN','DELETE 1'])
+      # Commit the referencing insert after the parent's snapshot but before
+      # DELETE acquires its key lock. Publication must see the new child.
+      i.puts 'BEGIN ISOLATION LEVEL REPEATABLE READ;'
+      expect(o.gets.chomp).to eq('BEGIN')
       execute('INSERT INTO child VALUES(1);')
+      i.puts 'DELETE FROM t WHERE id=1;'
+      expect(o.gets.chomp).to eq('DELETE 1')
       i.puts 'COMMIT;'
       expect(o.gets).to include('foreign key violation')
     end

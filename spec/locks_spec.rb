@@ -42,6 +42,66 @@ describe 'cross-process row locks' do
     end
   end
 
+  it 'implements every pair of PostgreSQL row lock strengths' do
+    modes = ['KEY SHARE', 'SHARE', 'NO KEY UPDATE', 'UPDATE']
+    compatible = [[true, true, true, false], [true, true, false, false],
+                  [true, false, false, false], [false, false, false, false]]
+    modes.each_with_index do |held, i|
+      session do |input, output, _|
+        begin_session(input, output)
+        input.puts "SELECT id FROM t WHERE id=1 FOR #{held};"
+        expect(3.times.map { output.gets.chomp }).to eq(['id', '1', 'SELECT 1'])
+        modes.each_with_index do |wanted, j|
+          sql = "SELECT id FROM t WHERE id=1 FOR #{wanted} NOWAIT;"
+          if compatible[i][j]
+            expect(execute(sql)).to include('1')
+          else
+            execute(sql, error: 'lock not available')
+          end
+        end
+      end
+    end
+  end
+
+  it 'drops partial key locks when SKIP LOCKED skips a non-key writer' do
+    session do |a, x, _|
+      session do |b, y, _|
+        begin_session(a, x)
+        begin_session(b, y)
+        a.puts 'UPDATE t SET v=7 WHERE id=1;'
+        expect(x.gets.chomp).to eq('UPDATE 1')
+        b.puts 'SELECT id FROM t WHERE id=1 FOR SHARE SKIP LOCKED;'
+        expect(2.times.map { y.gets.chomp }).to eq(['id', 'SELECT 0'])
+        a.puts 'ROLLBACK;'
+        expect(x.gets.chomp).to eq('ROLLBACK')
+        expect(execute('SELECT id FROM t WHERE id=1 FOR UPDATE NOWAIT;')).to include('1')
+      end
+    end
+  end
+
+  it 'locks only referenced parent keys and allows non-key changes' do
+    execute('CREATE TABLE child(parent INT REFERENCES t(id));')
+    session do |i, o, _|
+      begin_session(i, o)
+      i.puts 'INSERT INTO child VALUES (1);'
+      expect(o.gets.chomp).to eq('INSERT 0 1')
+      expect(execute('SET lock_timeout=40; UPDATE t SET v=9 WHERE id=1;')).to include('UPDATE 1')
+      execute('SET lock_timeout=40; UPDATE t SET id=4 WHERE id=1;', error: 'lock timeout')
+      execute('SET lock_timeout=40; DELETE FROM t WHERE id=1;', error: 'lock timeout')
+      expect(execute('SET lock_timeout=40; DELETE FROM t WHERE id=2;')).to include('DELETE 1')
+      i.puts 'COMMIT;'
+      expect(o.gets.chomp).to eq('COMMIT')
+    end
+    execute('DELETE FROM t WHERE id=1;', error: 'foreign key violation')
+    session do |i, o, _|
+      begin_session(i, o)
+      i.puts 'DELETE FROM t WHERE id=3;'
+      expect(o.gets.chomp).to eq('DELETE 1')
+      execute('SET lock_timeout=40; INSERT INTO child VALUES (3);', error: 'lock timeout')
+    end
+    expect(execute('SELECT * FROM child;')).to eq(['parent', '1', 'SELECT 1'])
+  end
+
   it 'rechecks read committed expressions after waking a waiter' do
     session do |a,x,_|
       session do |b,y,_|

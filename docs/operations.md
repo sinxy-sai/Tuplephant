@@ -47,7 +47,18 @@ SELECT id FROM users ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED;
 COMMIT;
 ```
 
-UPDATE 和 DELETE 自动获取排他行锁。单表 SELECT 支持 FOR UPDATE 和 FOR SHARE。共享锁之间兼容，普通快照读取不会等待行锁。NOWAIT 遇到冲突立即返回 55P03，SKIP LOCKED 跳过已锁定行后再计算 LIMIT。会话级 lock_timeout 以毫秒计，0 表示无限等待。死锁错误码为 40P01，应用应回滚并重试。
+单表 SELECT 支持四种锁强度。普通快照读取不会等待行锁。下表列出不同事务锁定同一行时的兼容关系。
+
+| 已持有的锁 | 请求 KEY SHARE | 请求 SHARE | 请求 NO KEY UPDATE | 请求 UPDATE |
+| --- | --- | --- | --- | --- |
+| FOR KEY SHARE | 允许 | 允许 | 允许 | 等待 |
+| FOR SHARE | 允许 | 允许 | 等待 | 等待 |
+| FOR NO KEY UPDATE | 允许 | 等待 | 等待 | 等待 |
+| FOR UPDATE | 等待 | 等待 | 等待 | 等待 |
+
+DELETE 和对主键或唯一键列赋值的 UPDATE 会自动获取 FOR UPDATE。其他 UPDATE 获取 FOR NO KEY UPDATE。写入带外键的行时，会在被引用的父行上获取 FOR KEY SHARE，因此其他事务仍可更新父行的普通字段。提交时如果合并了并发修改，还会重新校验外键。
+
+NOWAIT 遇到冲突立即返回 55P03，SKIP LOCKED 跳过已锁定行后再计算 LIMIT。会话级 lock_timeout 以毫秒计，0 表示无限等待。死锁错误码为 40P01，应用应回滚并重试。
 
 提交、回滚或进程退出会释放锁。回到保存点时撤销其后获得的锁和锁升级。锁定查询对目标行排序后再加锁，使用内存排序，暂不支持联表、聚合和去重。可重复读和串行化事务的锁定查询在快照过期时会保守地报告冲突。运行检查点前先结束持锁事务。
 

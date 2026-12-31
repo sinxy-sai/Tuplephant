@@ -48,7 +48,8 @@ typedef struct {
     Expr *where, *group[MAX_KEYS];
     SortKey order[MAX_KEYS];
     int n, ngroup, norder;
-    bool aggregate, distinct, actual, locking, exclusive;
+    bool aggregate, distinct, actual, locking;
+    LockMode lock_mode;
     Tid current;
     WaitPolicy policy;
     size_t runs;
@@ -292,9 +293,16 @@ static void parse_query(Parser *p, Query *q) {
         if (db->readonly || db->tx_readonly)
             fail(db, "read-only role");
         q->locking = true;
-        q->exclusive = take(p, "update");
-        if (!q->exclusive)
+        if (take(p, "update"))
+            q->lock_mode = ROW_UPDATE;
+        else if (take(p, "no")) {
+            need(p, "key");
+            need(p, "update");
+            q->lock_mode = NO_KEY_UPDATE;
+        } else {
+            q->lock_mode = take(p, "key") ? KEY_SHARE : ROW_SHARE;
             need(p, "share");
+        }
         if (take(p, "nowait"))
             q->policy = NO_WAIT;
         else if (take(p, "skip")) {
@@ -801,7 +809,7 @@ static void select_rows(Parser *p, int explain, Expr *list) {
         uint64_t max = (uint64_t)q->offset + (uint64_t)q->limit;
         for (size_t i = 0; i < q->count && n < max; i++) {
             Result *r = q->results[i];
-            if (row_lock(db, r->tid, q->exclusive, q->policy))
+            if (row_lock(db, r->tid, q->lock_mode, q->policy))
                 q->results[n++] = r;
         }
         q->count = n;
