@@ -205,12 +205,17 @@ const Page *read_page(DB *db, uint32_t id) {
     Mapping m = s->map[id];
     if (m.dirty)
         return m.dirty;
-    if (!m.offset)
+    return read_image(db, m.offset);
+}
+
+const Page *read_image(DB *db, off_t offset) {
+    Store *s = &db->store;
+    if (!offset)
         fail(db, "missing page");
     // Clean versions are immutable. The log offset uniquely identifies each
     // image. Dirty copies live in the private write set and stay pinned.
     for (unsigned i = 0; i < CACHE_SIZE; i++) {
-        if (s->cache[i].offset == m.offset) {
+        if (s->cache[i].offset == offset) {
             s->hits++;
             s->cache[i].recent = true;
             return &s->cache[i].data;
@@ -225,8 +230,8 @@ const Page *read_page(DB *db, uint32_t id) {
         s->cache[slot].recent = false;
     } while (true);
     s->cache[slot].offset = 0;
-    io(db, s->fd, false, m.offset, &s->cache[slot].data, PAGE_BYTES);
-    s->cache[slot].offset = m.offset;
+    io(db, s->fd, false, offset, &s->cache[slot].data, PAGE_BYTES);
+    s->cache[slot].offset = offset;
     s->cache[slot].recent = true;
     return &s->cache[slot].data;
 }
@@ -277,9 +282,12 @@ static off_t file_size(DB *db) {
 
 // Rebuild the logical-to-physical page map from the committed prefix only.
 // Reject damaged complete frames. A torn final append is safe to ignore.
-static void replay(DB *db) {
+// With latest supplied, collect only offsets of changed committed pages.
+// This probes the tail without mutating the transaction's original snapshot.
+static void replay(DB *db, off_t *latest) {
     Store *s = &db->store;
-    off_t end = file_size(db);
+    off_t end = file_size(db), revision = s->revision;
+    uint32_t count = s->committed;
     // Never treat a small unrelated file as a torn first commit.
     if (!s->revision && end && end < (off_t)sizeof(Header)) {
         uint32_t prefix = 0, magic = FRAME_MAGIC, legacy = LEGACY_FRAME, v2 = V2_FRAME;
@@ -288,8 +296,8 @@ static void replay(DB *db) {
         if (memcmp(&prefix, &magic, n) && memcmp(&prefix, &legacy, n) && memcmp(&prefix, &v2, n))
             fail(db, "unrecognized database file");
     }
-    while (end - s->revision >= (off_t)sizeof(Header)) {
-        off_t pos = s->revision;
+    while (end - revision >= (off_t)sizeof(Header)) {
+        off_t pos = revision;
         Header header;
         io(db, db->store.fd, false, pos, &header, sizeof header);
         if (!valid_header(header))
@@ -312,20 +320,29 @@ static void replay(DB *db) {
         for (uint32_t i = 0; i < header.count; i++) {
             uint32_t id;
             io(db, db->store.fd, false, pos, &id, sizeof id);
-            if (id > s->count)
+            if (id > count)
                 fail(db, "noncontiguous page allocation");
-            if (id == s->count)
-                allocate(db);
-            s->map[id].offset = pos + sizeof id;
+            if (id == count) {
+                if (!latest)
+                    allocate(db);
+                count++;
+            }
+            if (!latest)
+                s->map[id].offset = pos + sizeof id;
+            else if (id < s->committed)
+                latest[id] = pos + sizeof id;
             pos += sizeof(Record);
         }
-        s->revision = pos + sizeof expected;
-        s->committed = s->count;
+        revision = pos + sizeof expected;
+        if (!latest) {
+            s->revision = revision;
+            s->committed = s->count;
+        }
     }
 }
 void refresh(DB *db) {
     lock(db, LOCK_SH);
-    replay(db);
+    replay(db, NULL);
     lock(db, LOCK_UN);
 }
 
@@ -340,7 +357,7 @@ static void advance_snapshot(DB *db) {
     Mark mark = mark_memory(db);
     Delta *changes = capture_writes(db);
     reset_pages(db);
-    replay(db);
+    replay(db, NULL);
     restore_writes(db, changes);
     rewind_memory(db, mark);
 }
@@ -355,7 +372,7 @@ void refresh_statement(DB *db) {
 }
 // Resolve the race between reading a snapshot and obtaining row locks.
 // All targets are locked before the first mutation or result is emitted.
-void recheck_locks(DB *db, bool locking_read) {
+const off_t *recheck_locks(DB *db, bool locking_read) {
     Store *s = &db->store;
     lock(db, LOCK_SH);
     off_t len = file_size(db) - s->revision;
@@ -367,15 +384,29 @@ void recheck_locks(DB *db, bool locking_read) {
             fail(db, "invalid transaction header");
         changed = (uint64_t)len >= sizeof h + (uint64_t)h.count * sizeof(Record) + 4;
     }
+    if (changed && db->transaction && db->isolation == REPEATABLE_READ) {
+        if (db->ddl || !s->committed)
+            fail(db, "serialization conflict, schema changed");
+        off_t *latest = reserve(db, s->committed * sizeof *latest);
+        replay(db, latest);
+        lock(db, LOCK_UN);
+        if (latest[0]) {
+            uint32_t epoch = read_page(db, 0)->catalog.ddl_epoch;
+            if (read_image(db, latest[0])->catalog.ddl_epoch != epoch)
+                fail(db, "serialization conflict, schema changed");
+        }
+        return latest;
+    }
     lock(db, LOCK_UN);
     if (!changed)
-        return;
+        return NULL;
     if (!db->transaction || db->isolation == READ_COMMITTED) {
         db->retry = true;
         fail(db, "serialization conflict, snapshot advanced");
     }
     if (locking_read)
         fail(db, "serialization conflict, stale locking read");
+    return NULL;
 }
 
 static void write_frame(DB *db, int fd, off_t pos, uint32_t n, bool all) {
@@ -487,7 +518,7 @@ static int copy_snapshot(DB *db, const char *source, const char *target, char *t
         // Serialize the final replay and atomic replacement with appends.
         lock(db, LOCK_EX);
         checkpoint_guard(db);
-        replay(db);
+        replay(db, NULL);
         struct stat named;
         if (fstat(db->store.fd, &original) || lstat(source, &named) || !S_ISREG(named.st_mode) ||
             named.st_ino != original.st_ino || named.st_dev != original.st_dev ||

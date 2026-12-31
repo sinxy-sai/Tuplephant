@@ -813,8 +813,10 @@ static void select_rows(Parser *p, int explain, Expr *list) {
                 q->results[n++] = r;
         }
         q->count = n;
-        if (n)
-            recheck_locks(db, true);
+        const off_t *latest = n ? recheck_locks(db, true) : NULL;
+        if (latest)
+            for (size_t i = 0; i < n; i++)
+                validate_target(db, latest, q->results[i]->tid);
     }
     if (q->actual) {
         explain_plan(db, q);

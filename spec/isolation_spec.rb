@@ -43,10 +43,10 @@ describe 'isolation and savepoints' do
       # The writer now holds an exclusive row lock until transaction end.
       # Exercise ABA between snapshot acquisition and the first local write.
       execute('UPDATE t SET v=1 WHERE id=1; UPDATE t SET v=0 WHERE id=1;')
-      input.puts 'UPDATE t SET v=7 WHERE id=1;'
-      expect(output.gets.chomp).to eq('UPDATE 1')
-      input.puts 'COMMIT;'
+      input.puts 'UPDATE t SET v=7 WHERE id=1 RETURNING id;'
       expect(output.gets).to include('serialization conflict')
+      input.puts 'ROLLBACK;'
+      expect(output.gets.chomp).to eq('ROLLBACK')
     end
     expect(execute('SELECT v FROM t WHERE id=1;')).to include('0')
   end

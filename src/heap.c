@@ -149,6 +149,18 @@ static Version version_at(DB *db, const Page *p, Tid tid) {
 Version row_version(DB *db, Tid tid) {
     return version_at(db, read_page(db, tid.page), tid);
 }
+// A changed page can contain many unrelated rows. Compare identities and
+// generations, even when a concurrent writer restored the original value.
+void validate_target(DB *db, const off_t *latest, Tid tid) {
+    if (tid.page >= db->store.committed || !latest[tid.page])
+        return;
+    Version v = row_version(db, tid);
+    if (v.generation & PENDING)
+        return; // A private insert or a prior write already locked by us.
+    Version current = version_at(db, read_image(db, latest[tid.page]), tid);
+    if (v.id != current.id || v.generation != current.generation)
+        fail(db, "serialization conflict, locked row changed");
+}
 void check_chain(DB *db, Tid tid) {
     Version v = row_version(db, tid);
     if ((v.generation & PENDING) || (v.id & LOCAL_ROW))
