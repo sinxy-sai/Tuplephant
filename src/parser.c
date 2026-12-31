@@ -135,7 +135,14 @@ Expr *expression(Parser *p, int precedence) {
     if (++p->depth > 64)
         fail(db, "expression too deep");
     Expr *e = reserve(db, sizeof *e);
-    if (take(p, "(")) {
+    if (take(p, "$")) {
+        int64_t j = positive(p);
+        if (j < 1 || j > db->nparams)
+            fail(db, "unbound parameter");
+        e->literal = db->params[j - 1];
+        e->parameter = true;
+        parameter_type(db, e, db->param_types[j - 1]);
+    } else if (take(p, "(")) {
         e = expression(p, 1);
         need(p, ")");
     } else if (take(p, "not")) {
@@ -240,6 +247,29 @@ static bool number_type(Type t) {
 static bool compatible(Type a, Type b) {
     return !a || !b || a == b || (number_type(a) && number_type(b));
 }
+void parameter_type(DB *db, Expr *e, Type type) {
+    if (!e || !e->parameter || e->literal.type != TEXT || type == TEXT || !type)
+        return;
+    const char *s = e->literal.text;
+    char *end = NULL;
+    Value v = {.type = type};
+    errno = 0;
+    if (type == INTEGER)
+        v.number = strtoll(s, &end, 10);
+    else if (type == REAL)
+        v.real = strtod(s, &end);
+    else if (type == BOOLEAN) {
+        if (!strcasecmp(s, "true") || !strcasecmp(s, "t") || !strcmp(s, "1"))
+            v.number = 1;
+        else if (strcasecmp(s, "false") && strcasecmp(s, "f") && strcmp(s, "0"))
+            fail(db, "invalid boolean parameter");
+    }
+    if (errno || (end && (end == s || *end)) || (type == REAL && !isfinite(v.real)))
+        fail(db, "invalid numeric parameter");
+    e->literal = v;
+    e->type = type;
+}
+
 Type bind_expr(DB *db, Scope *scope, Expr *e) {
     if (!e)
         return NIL;
@@ -248,6 +278,16 @@ Type bind_expr(DB *db, Scope *scope, Expr *e) {
     if (e->op == FIELD)
         return e->type = resolve(db, scope, e);
     Type a = bind_expr(db, scope, e->left), b = bind_expr(db, scope, e->right);
+    if (e->op >= ADD && e->op <= LE) {
+        if (a == TEXT && b && b != TEXT)
+            parameter_type(db, e->left, b);
+        if (b == TEXT && a && a != TEXT)
+            parameter_type(db, e->right, a);
+        if (e->left)
+            a = e->left->type;
+        if (e->right)
+            b = e->right->type;
+    }
     Type expected = INTEGER;
     if (e->op == IS_NULL || e->op == IS_NOT_NULL)
         return e->type = BOOLEAN;

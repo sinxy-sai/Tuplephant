@@ -2,7 +2,7 @@ CC = gcc
 CFLAGS ?= -std=gnu11 -Wall -Wextra -O2
 SOURCES = db.c $(wildcard src/*.c)
 
-.PHONY: bench all run clean test check sanitize format
+.PHONY: test-libpq bench all run clean test check sanitize format
 
 all: tuplephant db
 
@@ -25,8 +25,12 @@ test: all
 bench: tuplephant
 	python3 spec/benchmark.py
 
+test-libpq: tuplephant
+	timeout 30s python3 spec/libpq.py
+
 check: test
 	python3 spec/compare_sql.py
+	@if python3 -c 'import ctypes; ctypes.CDLL("libpq.so.5")' 2>/dev/null; then $(MAKE) test-libpq; else echo "Skipping libpq integration (libpq.so.5 unavailable)"; fi
 
 sanitize:
 	$(MAKE) -B check CFLAGS="-std=gnu11 -g -O1 -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie"

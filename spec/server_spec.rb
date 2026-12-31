@@ -93,4 +93,24 @@ describe 'PostgreSQL simple query protocol' do
     end
     expect(execute('SELECT n FROM t;')).to include('2')
   end
+
+  it 'accepts text parameters and recovers at Sync after a bad Bind' do
+    server do
+      c = connect
+      packet = ->(tag, data) { tag + [data.bytesize+4].pack('N') + data }
+      parse = packet.call('P', "\0SELECT $1, '$1'\0" + [1,25].pack('nN'))
+      bind = packet.call('B', "\0\0" + [0,1,3].pack('nnN') + "a'b" + [0].pack('n'))
+      describe = packet.call('D', "P\0")
+      run = packet.call('E', "\0" + [0].pack('N'))
+      sync = packet.call('S', '')
+      c.write(parse + bind + describe + run + sync)
+      frames = response(c)
+      expect(frames.map(&:first)).to eq(%w[1 2 T D C Z])
+      expect(frames.assoc('D').last).to include("a'b",'$1')
+      c.write(packet.call('B', "\0") + run + sync)
+      expect(response(c).map(&:first)).to eq(%w[E Z])
+      expect(query(c, 'SELECT 1;').last).to eq(['Z','I'])
+      c.close
+    end
+  end
 end

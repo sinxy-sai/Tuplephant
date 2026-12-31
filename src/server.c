@@ -11,8 +11,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-// PostgreSQL v3, Simple Query messages, text results only. Access is
-// controlled by the private socket directory, not the supplied user name.
+// PostgreSQL v3 with text results. Unix access uses directory permissions.
+// Loopback TCP requires an enabled role and a dedicated local password.
 #define MAX_MESSAGE (1024 * 1024)
 static bool receive(int fd, void *buf, size_t n) {
     while (n) {
@@ -76,7 +76,43 @@ static void parameter(FILE *out, const char *name, const char *value) {
     string(out, value);
 }
 
-static bool startup(int fd, FILE *out) {
+static bool authenticate(DB *db, int fd, FILE *out, char *data, size_t len) {
+    char *user = NULL, *end = data + len;
+    for (char *p = data + 4; p < end && *p;) {
+        char *key = p;
+        p += strlen(p) + 1;
+        if (p >= end)
+            return false;
+        if (!strcmp(key, "user"))
+            user = p;
+        p += strlen(p) + 1;
+    }
+    db->readonly = user && !strcmp(user, "reader");
+    const char *password = db->readonly                      ? getenv("TUPLEPHANT_READER_PASSWORD")
+                           : user && !strcmp(user, "writer") ? getenv("TUPLEPHANT_WRITER_PASSWORD")
+                                                             : NULL;
+    message(out, 'R', 4);
+    number(out, 3);
+    char tag;
+    if (fflush(out) < 0 || !receive(fd, &tag, 1) || tag != 'p')
+        return false;
+    size_t size;
+    char *input = packet(fd, &size);
+    if (!input)
+        return false;
+    bool valid = password && size == strlen(password) + 1 && !input[size - 1];
+    if (valid) {
+        volatile unsigned char diff = 0;
+        for (size_t i = 0; i < size - 1; i++)
+            diff |= input[i] ^ password[i];
+        valid = !diff;
+    }
+    explicit_bzero(input, size);
+    free(input);
+    return valid;
+}
+
+static bool startup(DB *db, int fd, FILE *out, bool tcp) {
     for (;;) {
         size_t len;
         char *data = packet(fd, &len);
@@ -87,6 +123,11 @@ static bool startup(int fd, FILE *out) {
             memcpy(&version, data, 4);
         version = ntohl(version);
         bool valid = len > 4 && !data[len - 1];
+        if (tcp && valid && (version >> 16) == 3 && !authenticate(db, fd, out, data, len)) {
+            free(data);
+            error_response(out, "28P01", "authentication failed");
+            return false;
+        }
         free(data);
         if (len == 4 && (version == 80877103 || version == 80877104)) {
             fputc('N', out);
@@ -224,20 +265,229 @@ failed:
         sql(db, "ROLLBACK");
 }
 
-static void session(DB *db, const char *path, int fd, FILE *out) {
-    if (!startup(fd, out))
-        return;
-    if (setjmp(db->recover)) {
-        error_response(out, "58030", db->error);
-        return;
+// Extended query subset. Keep SQL separate from values throughout binding.
+// One portal at a time, 16 statement slots, text parameters and output.
+typedef struct {
+    char name[64];
+    char *sql;
+    uint32_t oid[MAX_PARAMS];
+    unsigned count;
+} Prepared;
+typedef struct {
+    Prepared stmts[16], *bound;
+    char portal[64];
+    char *values;
+    bool describe, done;
+} Protocol;
+typedef struct {
+    char *p, *end;
+    bool bad;
+} Cursor;
+static unsigned read_int(Cursor *c, unsigned bytes) {
+    if ((size_t)(c->end - c->p) < bytes) {
+        c->bad = true;
+        return 0;
     }
-    open_store(db, path);
-    db->output = (Output){out, columns, row};
-    bool syncing = false;
+    unsigned v = 0;
+    while (bytes--)
+        v = v * 256 + (unsigned char)*c->p++;
+    return v;
+}
+static char *read_string(Cursor *c) {
+    char *s = c->p;
+    size_t n = strlen(s); // packet supplies a sentinel byte
+    if (s + n == c->end) {
+        c->bad = true;
+        return "";
+    }
+    c->p += n + 1;
+    return s;
+}
+static bool complete(Cursor *c) {
+    return !c->bad && c->p == c->end;
+}
+
+static Prepared *find_statement(Protocol *state, const char *name, bool create) {
+    Prepared *empty = NULL;
+    for (unsigned i = 0; i < 16; i++) {
+        Prepared *p = &state->stmts[i];
+        if (!p->sql)
+            empty = p;
+        else if (!strcmp(p->name, name))
+            return p;
+    }
+    return create ? empty : NULL;
+}
+static bool parse_statement(Protocol *state, Cursor *c) {
+    char *name = read_string(c), *source = read_string(c);
+    unsigned n = read_int(c, 2);
+    Prepared *p = find_statement(state, name, true);
+    if (!p || strlen(name) >= sizeof p->name || n > MAX_PARAMS || (p->sql && *name))
+        return false;
+    Prepared next = {.count = n};
+    for (unsigned i = 0; i < n; i++)
+        next.oid[i] = read_int(c, 4);
+    if (!complete(c) || !(next.sql = strdup(source)))
+        return false;
+    strcpy(next.name, name);
+    if (state->bound == p)
+        state->bound = NULL;
+    free(p->sql);
+    *p = next;
+    return true;
+}
+static bool text_formats(Cursor *c, unsigned *count) {
+    *count = read_int(c, 2);
+    if (*count > MAX_FIELDS)
+        return false;
+    for (unsigned i = 0; i < *count; i++)
+        if (read_int(c, 2))
+            return false;
+    return !c->bad;
+}
+static bool bind_portal(DB *db, Protocol *state, Cursor *c) {
+    char *portal = read_string(c);
+    Prepared *p = find_statement(state, read_string(c), false);
+    unsigned formats;
+    if (!p || strlen(portal) >= sizeof state->portal || !text_formats(c, &formats))
+        return false;
+    unsigned n = read_int(c, 2);
+    if (n > MAX_PARAMS || (p->count && p->count != n) || (formats > 1 && formats != n))
+        return false;
+    free(state->values);
+    state->bound = NULL;
+    char *dest = state->values = malloc((size_t)(c->end - c->p) + 1);
+    if (!dest)
+        return false;
+    for (unsigned i = 0; i < n; i++) {
+        uint32_t len = read_int(c, 4);
+        db->params[i] = (Value){0};
+        if (len == UINT32_MAX)
+            continue;
+        if (len > (size_t)(c->end - c->p) || memchr(c->p, 0, len))
+            return false;
+        memcpy(dest, c->p, len);
+        c->p += len;
+        dest[len] = 0;
+        db->params[i] = (Value){.type = TEXT, .text = dest};
+        dest += len + 1;
+    }
+    if (!text_formats(c, &formats) || !complete(c))
+        return false;
+    strcpy(state->portal, portal);
+    state->bound = p;
+    state->describe = state->done = false;
+    if (!p->count)
+        p->count = n;
+    return true;
+}
+typedef struct {
+    FILE *out;
+    bool describe, rows;
+} Response;
+static void result_columns(void *ctx, int n, const char **names, Type *types) {
+    Response *r = ctx;
+    r->rows = true;
+    if (r->describe)
+        columns(r->out, n, names, types);
+}
+static void result_row(void *ctx, int n, const Value *values) {
+    row(((Response *)ctx)->out, n, values);
+}
+static bool extended(DB *db, FILE *out, Protocol *state, char tag, Cursor c) {
+    if (tag == 'H' && complete(&c))
+        return true;
+    if (tag == 'P' && parse_statement(state, &c)) {
+        message(out, '1', 0);
+        return true;
+    }
+    if (tag == 'B' && bind_portal(db, state, &c)) {
+        message(out, '2', 0);
+        return true;
+    }
+    if (tag == 'D' || tag == 'C') {
+        unsigned kind = read_int(&c, 1);
+        const char *name = read_string(&c);
+        if (!complete(&c))
+            goto invalid;
+        if (kind == 'S') {
+            Prepared *p = find_statement(state, name, false);
+            if (!p)
+                goto invalid;
+            if (tag == 'D') {
+                message(out, 't', 2 + 4 * p->count);
+                short_int(out, p->count);
+                for (unsigned i = 0; i < p->count; i++)
+                    number(out, p->oid[i]);
+                message(out, 'n', 0);
+                return true;
+            }
+            if (state->bound == p)
+                state->bound = NULL;
+            free(p->sql);
+            p->sql = NULL;
+        } else if (kind == 'P' && state->bound && !strcmp(name, state->portal)) {
+            if (tag == 'D') {
+                state->describe = true;
+                return true;
+            }
+            state->bound = NULL;
+        } else
+            goto invalid;
+        message(out, '3', 0);
+        return true;
+    }
+    if (tag == 'E') {
+        const char *name = read_string(&c);
+        if (read_int(&c, 4) || !complete(&c) || !state->bound || state->done ||
+            strcmp(name, state->portal))
+            goto invalid;
+        state->done = true;
+        Response reply = {.out = out, .describe = state->describe};
+        db->output = (Output){&reply, result_columns, result_row};
+        Prepared *p = state->bound;
+        db->nparams = p->count;
+        for (unsigned i = 0; i < p->count; i++) {
+            uint32_t oid = p->oid[i];
+            db->param_types[i] = oid == 16                             ? BOOLEAN
+                                 : oid == 20 || oid == 21 || oid == 23 ? INTEGER
+                                 : oid == 700 || oid == 701            ? REAL
+                                                                       : TEXT;
+        }
+        bool ok = sql(db, p->sql);
+        db->nparams = 0;
+        db->output = (Output){out, columns, row};
+        if (!ok) {
+            error_response(out, strstr(db->error, "serialization conflict") ? "40001" : "XX000",
+                           db->error);
+            return false;
+        }
+        if (reply.describe && !reply.rows)
+            message(out, 'n', 0);
+        if (!db->tag[0])
+            message(out, 'I', 0);
+        else {
+            message(out, 'C', strlen(db->tag) + 1);
+            string(out, db->tag);
+        }
+        return true;
+    }
+invalid:
+    error_response(out, "0A000", "invalid or unsupported extended query message");
+    if (db->transaction) {
+        discard(db);
+        db->failed = true;
+    }
+    return false;
+}
+
+static void protocol(DB *db, int fd, FILE *out, Protocol *state) {
+    bool ready = true, ignore = false;
     for (;;) {
-        if (!syncing) {
+        if (ready) {
             message(out, 'Z', 1);
             fputc(db->failed ? 'E' : db->transaction ? 'T' : 'I', out);
+            ready = false;
         }
         if (fflush(out) < 0)
             return;
@@ -248,22 +498,34 @@ static void session(DB *db, const char *path, int fd, FILE *out) {
         char *data = packet(fd, &len);
         if (!data)
             return;
-        if (tag == 'S')
-            syncing = false;
-        else if (!syncing) {
-            if (tag == 'Q' && len && strlen(data) == len - 1)
+        if (tag == 'S') {
+            ready = true;
+            ignore = false;
+        } else if (!ignore) {
+            if (tag == 'Q' && len && strlen(data) == len - 1) {
                 simple_query(db, out, data);
-            else {
-                error_response(out, "0A000", "only the simple query protocol is supported");
-                syncing = true;
-                if (db->transaction) {
-                    discard(db);
-                    db->failed = true;
-                }
-            }
+                ready = true;
+            } else if (!extended(db, out, state, tag, (Cursor){data, data + len, false}))
+                ignore = true;
         }
         free(data);
     }
+}
+
+static void session(DB *db, const char *path, int fd, FILE *out, bool tcp) {
+    if (!startup(db, fd, out, tcp))
+        return;
+    if (setjmp(db->recover)) {
+        error_response(out, "58030", db->error);
+        return;
+    }
+    open_store(db, path);
+    db->output = (Output){out, columns, row};
+    Protocol state = {0};
+    protocol(db, fd, out, &state);
+    for (unsigned i = 0; i < 16; i++)
+        free(state.stmts[i].sql);
+    free(state.values);
 }
 
 static bool verify_store(const char *path) {
@@ -289,6 +551,7 @@ static void stop(int sig) {
     stopping = 1;
 }
 
+static int accept_clients(const char *path, int listener, const char *label, bool tcp);
 int serve(const char *path, const char *dir) {
     struct stat st;
     if (lstat(dir, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
@@ -312,6 +575,36 @@ int serve(const char *path, const char *dir) {
             close(listener);
         return 1;
     }
+    return accept_clients(path, listener, address.sun_path, false);
+}
+int listen_tcp(const char *path, const char *port) {
+    char *end;
+    long n = strtol(port, &end, 10);
+    const char *writer = getenv("TUPLEPHANT_WRITER_PASSWORD"),
+               *reader = getenv("TUPLEPHANT_READER_PASSWORD");
+    if (*end || n < 0 || n > 65535 || (!writer && !reader) || (writer && strlen(writer) < 16) ||
+        (reader && strlen(reader) < 16) || (reader && writer && !strcmp(reader, writer))) {
+        fprintf(stderr, "Use a valid port and distinct role passwords of at least 16 bytes\\n");
+        return 1;
+    }
+    if (!verify_store(path))
+        return 1;
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons(n)};
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    socklen_t size = sizeof addr;
+    if (fd < 0 || bind(fd, (struct sockaddr *)&addr, size) ||
+        getsockname(fd, (struct sockaddr *)&addr, &size)) {
+        perror("listen");
+        if (fd >= 0)
+            close(fd);
+        return 1;
+    }
+    char label[48];
+    snprintf(label, sizeof label, "127.0.0.1:%u", ntohs(addr.sin_port));
+    return accept_clients(path, fd, label, true);
+}
+static int accept_clients(const char *path, int listener, const char *label, bool tcp) {
     struct sigaction sa = {.sa_handler = stop};
     sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, NULL);
@@ -320,11 +613,12 @@ int serve(const char *path, const char *dir) {
     signal(SIGPIPE, SIG_IGN);
     if (listen(listener, 16) < 0) {
         perror("listen");
-        unlink(address.sun_path);
+        if (!tcp)
+            unlink(label);
         close(listener);
         return 1;
     }
-    fprintf(stderr, "Tuplephant listening on %s\n", address.sun_path);
+    fprintf(stderr, "Tuplephant listening on %s\n", label);
     while (!stopping) {
         int fd = accept(listener, NULL, NULL);
         if (fd < 0) {
@@ -343,7 +637,7 @@ int serve(const char *path, const char *dir) {
             if (!db || !out)
                 _exit(1);
             db->store.fd = -1;
-            session(db, path, fd, out);
+            session(db, path, fd, out, tcp);
             close_store(db);
             free(db);
             fclose(out);
@@ -354,6 +648,7 @@ int serve(const char *path, const char *dir) {
         close(fd);
     }
     close(listener);
-    unlink(address.sun_path);
+    if (!tcp)
+        unlink(label);
     return stopping ? 0 : 1;
 }
