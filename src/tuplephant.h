@@ -166,6 +166,7 @@ unsigned hash_value(unsigned hash, Value v);
 int compare(Value a, Value b);
 bool sql(DB *db, const char *source);
 int export_legacy(const char *path);
+int checkpoint(const char *path);
 int backup(const char *source, const char *target);
 int serve(const char *path, const char *dir);
 int legacy_main(const char *filename, char *first_line);
