@@ -448,7 +448,9 @@ static void execute(Parser *p) {
     if (strcmp(p->token, "update") && strcmp(p->token, "select") && strcmp(p->token, "show") &&
         strcmp(p->token, "explain"))
         db->row_merge = false;
-    if (take(p, "alter"))
+    if (take(p, "analyze"))
+        analyze_table(p);
+    else if (take(p, "alter"))
         alter(p);
     else if (take(p, "create"))
         create(p);
@@ -476,8 +478,9 @@ static void execute(Parser *p) {
     else if (take(p, "select"))
         query(p, false);
     else if (take(p, "explain")) {
+        bool run = take(p, "analyze");
         need(p, "select");
-        query(p, true);
+        query(p, run ? 2 : 1);
     } else
         fail(db, "unsupported statement near '%s'", p->token);
     if (!db->transaction)

@@ -64,5 +64,6 @@ Value evaluate(DB *db, Expr *e, const Value *row);
 bool matches(DB *db, Expr *e, const Value *row);
 void plan_scan(DB *db, Scan *scan, Expr *where);
 void subquery(Parser *p, Expr *list);
-void query(Parser *p, bool explain);
+void analyze_table(Parser *p);
+void query(Parser *p, int explain);
 #endif

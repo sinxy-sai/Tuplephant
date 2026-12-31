@@ -45,13 +45,26 @@ void *reserve(DB *db, size_t bytes) {
     return (char *)block->data + block->left;
 }
 
-void release_all(DB *db) {
-    db->temporary = 0;
-    while (db->arena) {
+Mark mark_memory(DB *db) {
+    return (Mark){db->arena, db->arena ? db->arena->left : 0, db->temporary};
+}
+void rewind_memory(DB *db, Mark mark) {
+    db->temporary = mark.bytes;
+    while (db->arena != mark.block) {
         Arena *block = db->arena;
         db->arena = block->prev;
         free(block);
     }
+    if (mark.block) {
+        memset((char *)mark.block->data + mark.block->left, 0, mark.left - mark.block->left);
+        mark.block->left = mark.left;
+    }
+}
+void release_all(DB *db) {
+    rewind_memory(db, (Mark){0});
+    if (db->spool)
+        fclose(db->spool);
+    db->spool = NULL;
 }
 
 // A transaction is a header, N (logical page number, full page image) pairs,
