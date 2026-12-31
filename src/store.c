@@ -188,6 +188,8 @@ void discard(DB *db) {
     db->locked = false;
 }
 void close_store(DB *db) {
+    unlock_to(db, 0);
+    free(db->events);
     clear_marks(db);
     discard(db);
     release_all(db);
@@ -351,6 +353,31 @@ void refresh_statement(DB *db) {
     }
     lock(db, LOCK_UN);
 }
+// Resolve the race between reading a snapshot and obtaining row locks.
+// All targets are locked before the first mutation or result is emitted.
+void recheck_locks(DB *db, bool locking_read) {
+    Store *s = &db->store;
+    lock(db, LOCK_SH);
+    off_t len = file_size(db) - s->revision;
+    bool changed = false;
+    if (len >= (off_t)sizeof(Header)) {
+        Header h;
+        io(db, s->fd, false, s->revision, &h, sizeof h);
+        if (!valid_header(h))
+            fail(db, "invalid transaction header");
+        changed = (uint64_t)len >= sizeof h + (uint64_t)h.count * sizeof(Record) + 4;
+    }
+    lock(db, LOCK_UN);
+    if (!changed)
+        return;
+    if (!db->transaction || db->isolation == READ_COMMITTED) {
+        db->retry = true;
+        fail(db, "serialization conflict, snapshot advanced");
+    }
+    if (locking_read)
+        fail(db, "serialization conflict, stale locking read");
+}
+
 static void write_frame(DB *db, int fd, off_t pos, uint32_t n, bool all) {
     Store *s = &db->store;
     Header header = {FRAME_MAGIC, n, ~n};
@@ -459,6 +486,7 @@ static int copy_snapshot(DB *db, const char *source, const char *target, char *t
     if (compact) {
         // Serialize the final replay and atomic replacement with appends.
         lock(db, LOCK_EX);
+        checkpoint_guard(db);
         replay(db);
         struct stat named;
         if (fstat(db->store.fd, &original) || lstat(source, &named) || !S_ISREG(named.st_mode) ||

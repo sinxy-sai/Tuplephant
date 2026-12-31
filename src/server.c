@@ -260,7 +260,7 @@ static void simple_query(DB *db, FILE *out, char *s) {
         goto failed;
     return;
 failed:
-    error_response(out, strstr(db->error, "serialization conflict") ? "40001" : "XX000", db->error);
+    error_response(out, sqlstate(db), db->error);
     if (implicit && db->transaction)
         sql(db, "ROLLBACK");
 }
@@ -458,8 +458,7 @@ static bool extended(DB *db, FILE *out, Protocol *state, char tag, Cursor c) {
         db->nparams = 0;
         db->output = (Output){out, columns, row};
         if (!ok) {
-            error_response(out, strstr(db->error, "serialization conflict") ? "40001" : "XX000",
-                           db->error);
+            error_response(out, sqlstate(db), db->error);
             return false;
         }
         if (reply.describe && !reply.rows)
@@ -476,6 +475,7 @@ invalid:
     error_response(out, "0A000", "invalid or unsupported extended query message");
     if (db->transaction) {
         discard(db);
+        unlock_to(db, saved_locks(db));
         db->failed = true;
     }
     return false;

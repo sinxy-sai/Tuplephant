@@ -38,6 +38,19 @@ COMMIT;
 
 默认使用 `SERIALIZABLE`。普通语句失败后，可以回退到已有保存点再继续。若提交时报冲突，请先执行 `ROLLBACK`，再重新读取数据并重试整个事务。服务端的冲突错误使用 SQLSTATE `40001`。各隔离级别的写入规则见[快照与隔离](storage.md#快照与隔离)。
 
+## 行锁与任务领取
+
+```sql
+SET lock_timeout = 2000;
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT id FROM users ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED;
+COMMIT;
+```
+
+UPDATE 和 DELETE 自动获取排他行锁。单表 SELECT 支持 FOR UPDATE 和 FOR SHARE。共享锁之间兼容，普通快照读取不会等待行锁。NOWAIT 遇到冲突立即返回 55P03，SKIP LOCKED 跳过已锁定行后再计算 LIMIT。会话级 lock_timeout 以毫秒计，0 表示无限等待。死锁错误码为 40P01，应用应回滚并重试。
+
+提交、回滚或进程退出会释放锁。回到保存点时撤销其后获得的锁和锁升级。锁定查询对目标行排序后再加锁，使用内存排序，暂不支持联表、聚合和去重。可重复读和串行化事务的锁定查询在快照过期时会保守地报告冲突。运行检查点前先结束持锁事务。
+
 ## 模式和执行计划
 
 ```sql

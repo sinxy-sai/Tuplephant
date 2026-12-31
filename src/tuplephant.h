@@ -145,7 +145,20 @@ Version row_version(DB *db, Tid tid);
 void check_chain(DB *db, Tid tid);
 Version next_version(DB *db, Tid tid);
 
+typedef struct LockEvent LockEvent;
+typedef enum { WAIT, NO_WAIT, SKIP_LOCKED } WaitPolicy;
+void schema_lock(DB *db, bool exclusive, WaitPolicy policy);
+bool row_lock(DB *db, Tid tid, bool exclusive, WaitPolicy policy);
+void unlock_to(DB *db, unsigned depth);
+unsigned saved_locks(DB *db);
+void checkpoint_guard(DB *db);
+void recheck_locks(DB *db, bool locking_read);
+const char *sqlstate(const DB *db);
+
 struct DB {
+    LockEvent *events;
+    unsigned buckets[4096], held, lock_capacity, lock_timeout;
+    bool retry;
     Savepoint *marks;
     size_t saved_bytes;
     bool ddl, readonly;
