@@ -37,6 +37,9 @@ static void print_values(void *ctx, int n, const Value *v) {
         case NIL:
             printf("NULL");
             break;
+        case REAL:
+            printf("%.17g", v[i].real);
+            break;
         case INTEGER:
             printf("%" PRId64, v[i].number);
             break;

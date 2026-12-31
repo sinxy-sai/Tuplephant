@@ -1,5 +1,10 @@
 # Tuplephant 版本记录
 
+## 0.6.0
+
+- 新增 `REAL` / `DOUBLE PRECISION`、浮点运算和 `AVG`。`IN` 支持表达式列表和单列非关联子查询。支持 `BETWEEN`、`LIKE`、`NOT IN` 等否定形式。
+- `ALTER TABLE … ADD COLUMN` 以事务方式重写表并重建索引。支持列字面量默认值（文本最多 62 字节）、显式 `DEFAULT` 插入值，以及写操作 `RETURNING *` 或字段列表。
+
 ## 0.5.0
 
 - 增加嵌套 `SAVEPOINT`、`ROLLBACK TO`、`RELEASE`。保存点复制私有脏页，单连接总上限为 64 MiB，语句失败后仍可恢复。

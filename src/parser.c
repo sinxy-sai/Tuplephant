@@ -1,6 +1,7 @@
 #include "parser.h"
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -45,6 +46,20 @@ void advance(Parser *p) {
         p->kind = NUMBER;
         while (isdigit(*s))
             s++;
+        if (*s == '.' && isdigit(s[1])) {
+            s++;
+            while (isdigit(*s))
+                s++;
+        }
+        if (*s == 'e' || *s == 'E') {
+            s++;
+            if (*s == '-' || *s == '+')
+                s++;
+            if (!isdigit(*s))
+                fail(p->db, "invalid exponent");
+            while (isdigit(*s))
+                s++;
+        }
     } else {
         p->kind = SYMBOL;
         s++;
@@ -79,7 +94,7 @@ const char *identifier(Parser *p) {
     return name;
 }
 static int64_t integer(Parser *p, bool negative) {
-    if (p->kind != NUMBER)
+    if (p->kind != NUMBER || strpbrk(p->token, ".e"))
         fail(p->db, "expected integer");
     errno = 0;
     uint64_t value = strtoull(p->token, NULL, 10);
@@ -99,10 +114,21 @@ typedef struct {
     Op op;
     int precedence;
 } Operator;
-static const Operator ops[] = {{"or", OR, 1}, {"and", AND, 2}, {"is", IS_NULL, 3}, {"=", EQ, 3},
-                               {"!=", NE, 3}, {"<>", NE, 3},   {">", GT, 3},       {">=", GE, 3},
-                               {"<", LT, 3},  {"<=", LE, 3},   {"+", ADD, 4},      {"-", SUB, 4},
-                               {"*", MUL, 5}, {"/", DIV, 5},   {NULL, 0, 0}};
+static Value numeric(Parser *p, bool neg) {
+    if (!strpbrk(p->token, ".e"))
+        return (Value){.type = INTEGER, .number = integer(p, neg)};
+    double x = strtod(p->token, NULL);
+    if (!isfinite(x))
+        fail(p->db, "real out of range");
+    advance(p);
+    return (Value){.type = REAL, .real = neg ? -x : x};
+}
+static const Operator ops[] = {{"like", LIKE, 3}, {"between", BETWEEN, 3}, {"in", IN_LIST, 3},
+                               {"or", OR, 1},     {"and", AND, 2},         {"is", IS_NULL, 3},
+                               {"=", EQ, 3},      {"!=", NE, 3},           {"<>", NE, 3},
+                               {">", GT, 3},      {">=", GE, 3},           {"<", LT, 3},
+                               {"<=", LE, 3},     {"+", ADD, 4},           {"-", SUB, 4},
+                               {"*", MUL, 5},     {"/", DIV, 5},           {NULL, 0, 0}};
 
 Expr *expression(Parser *p, int precedence) {
     DB *db = p->db;
@@ -117,13 +143,13 @@ Expr *expression(Parser *p, int precedence) {
         e->left = expression(p, 3);
     } else if (take(p, "-")) {
         if (p->kind == NUMBER)
-            e->literal = (Value){.type = INTEGER, .number = integer(p, true)};
+            e->literal = numeric(p, true);
         else {
             e->op = NEG;
             e->left = expression(p, 6);
         }
     } else if (p->kind == NUMBER)
-        e->literal = (Value){.type = INTEGER, .number = positive(p)};
+        e->literal = numeric(p, false);
     else if (p->kind == STRING) {
         e->literal = (Value){.type = TEXT, .text = p->token};
         advance(p);
@@ -140,9 +166,12 @@ Expr *expression(Parser *p, int precedence) {
         }
     }
     for (int chain = 0;; chain++) {
+        bool negate = precedence <= 3 && take(p, "not");
         const Operator *op = ops;
         while (op->name && (p->kind == STRING || strcmp(op->name, p->token)))
             op++;
+        if (negate && op->op != IN_LIST && op->op != LIKE && op->op != BETWEEN)
+            fail(db, "expected IN, LIKE or BETWEEN");
         if (!op->name || op->precedence < precedence)
             break;
         if (chain >= 64)
@@ -151,13 +180,34 @@ Expr *expression(Parser *p, int precedence) {
         Expr *parent = reserve(db, sizeof *parent);
         parent->left = e;
         parent->op = op->op;
-        if (op->op == IS_NULL) {
+        if (op->op == IN_LIST) {
+            need(p, "(");
+            if (take(p, "select"))
+                subquery(p, parent);
+            else {
+                Expr **tail = &parent->extra;
+                do {
+                    *tail = expression(p, 1);
+                    tail = &(*tail)->next;
+                } while (take(p, ","));
+            }
+            need(p, ")");
+        } else if (op->op == BETWEEN) {
+            parent->right = expression(p, 4);
+            need(p, "and");
+            parent->extra = expression(p, 4);
+        } else if (op->op == IS_NULL) {
             if (take(p, "not"))
                 parent->op = IS_NOT_NULL;
             need(p, "null");
         } else
             parent->right = expression(p, op->precedence + 1);
         e = parent;
+        if (negate) {
+            e = reserve(db, sizeof *e);
+            e->op = NOT;
+            e->left = parent;
+        }
     }
     p->depth--;
     return e;
@@ -184,6 +234,12 @@ static Type resolve(DB *db, Scope *scope, Expr *e) {
     return result;
 }
 
+static bool number_type(Type t) {
+    return t == REAL || t == INTEGER;
+}
+static bool compatible(Type a, Type b) {
+    return !a || !b || a == b || (number_type(a) && number_type(b));
+}
 Type bind_expr(DB *db, Scope *scope, Expr *e) {
     if (!e)
         return NIL;
@@ -196,10 +252,31 @@ Type bind_expr(DB *db, Scope *scope, Expr *e) {
     if (e->op == IS_NULL || e->op == IS_NOT_NULL)
         return e->type = BOOLEAN;
     if (e->op >= EQ && e->op <= LE) {
-        if (a && b && a != b)
+        if (!compatible(a, b))
             fail(db, "cannot compare different types");
         return e->type = BOOLEAN;
     }
+    if (e->op == LIKE) {
+        if ((a && a != TEXT) || (b && b != TEXT))
+            fail(db, "LIKE requires text");
+        return e->type = BOOLEAN;
+    }
+    if (e->op == IN_LIST || e->op == BETWEEN) {
+        Type key = a ? a : b;
+        if (!compatible(a, b) || !compatible(key, e->element))
+            fail(db, "cannot compare different types");
+        for (Expr *x = e->extra; x; x = x->next) {
+            Type t = bind_expr(db, scope, x);
+            if (!compatible(key, t))
+                fail(db, "cannot compare different types");
+            if (!key)
+                key = t;
+        }
+        return e->type = BOOLEAN;
+    }
+    if (e->op >= NEG && e->op <= DIV && e->op != NOT && (a == REAL || b == REAL) &&
+        (!a || number_type(a)) && (!b || number_type(b)))
+        return e->type = REAL;
     if (e->op == NOT || e->op == AND || e->op == OR)
         expected = BOOLEAN;
     if ((a && a != expected) || (b && b != expected))
@@ -214,6 +291,34 @@ void predicate(DB *db, Scope *scope, Expr *e) {
 
 static Value boolean(bool b) {
     return (Value){.type = BOOLEAN, .number = b};
+}
+static const char *next_char(const char *s) {
+    s++;
+    while (((unsigned char)*s & 0xc0) == 0x80)
+        s++;
+    return s;
+}
+static bool like(const char *s, const char *p) {
+    const char *star = NULL, *start = NULL;
+    while (*s) {
+        if (*p == '%') {
+            star = ++p;
+            start = s;
+        } else if (*p == '_') {
+            p++;
+            s = next_char(s);
+        } else if (*s == *p) {
+            s++;
+            p++;
+        } else if (star) {
+            p = star;
+            s = start = next_char(start);
+        } else
+            return false;
+    }
+    while (*p == '%')
+        p++;
+    return !*p;
 }
 Value evaluate(DB *db, Expr *e, const Value *row) {
     if (!e)
@@ -230,6 +335,23 @@ Value evaluate(DB *db, Expr *e, const Value *row) {
     if (a.type && ((e->op == AND && !a.number) || (e->op == OR && a.number)))
         return a;
     Value b = evaluate(db, e->right, row);
+    if (e->op == IN_LIST) {
+        bool unknown = false;
+        for (Expr *x = e->extra; x; x = x->next) {
+            Value v = evaluate(db, x, row);
+            if (!a.type || !v.type)
+                unknown = true;
+            else if (!compare(a, v))
+                return boolean(true);
+        }
+        return unknown ? (Value){0} : boolean(false);
+    }
+    if (e->op == BETWEEN) {
+        Value c = evaluate(db, e->extra, row);
+        if (a.type && ((b.type && compare(a, b) < 0) || (c.type && compare(a, c) > 0)))
+            return boolean(false);
+        return a.type && b.type && c.type ? boolean(true) : (Value){0};
+    }
     if (b.type && ((e->op == AND && !b.number) || (e->op == OR && b.number)))
         return b;
     if (!a.type || (e->right && !b.type))
@@ -242,6 +364,22 @@ Value evaluate(DB *db, Expr *e, const Value *row) {
         int c = compare(a, b);
         bool result[] = {c == 0, c != 0, c > 0, c >= 0, c < 0, c <= 0};
         return boolean(result[e->op - EQ]);
+    }
+    if (e->op == LIKE)
+        return boolean(like(a.text, b.text));
+    if (e->type == REAL) {
+        double x = a.type == REAL ? a.real : (double)a.number,
+               y = b.type == REAL ? b.real : (double)b.number;
+        if (e->op == DIV && !y)
+            fail(db, "division by zero");
+        double z = e->op == NEG   ? -x
+                   : e->op == ADD ? x + y
+                   : e->op == SUB ? x - y
+                   : e->op == MUL ? x * y
+                                  : x / y;
+        if (!isfinite(z))
+            fail(db, "real overflow");
+        return (Value){.type = REAL, .real = z};
     }
     int64_t n = 0;
     bool overflow = false;

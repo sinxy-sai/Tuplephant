@@ -27,8 +27,12 @@ Table table_at(DB *db, uint32_t id) {
     for (unsigned i = 0; i < s->count; i++) {
         Column *col = &s->cols[i];
         if (!memchr(col->name, 0, NAME_LEN) || !memchr(col->index, 0, NAME_LEN) ||
-            col->type < INTEGER || col->type > BOOLEAN)
+            col->type < INTEGER || col->type > REAL)
             fail(db, "invalid column");
+        if (s->defaults[i].type &&
+            (s->defaults[i].type != col->type ||
+             (col->type == TEXT && !memchr(s->defaults[i].data, 0, sizeof s->defaults[i].data))))
+            fail(db, "invalid default");
         IndexKey k = s->keys[i];
         if (k.n > sizeof k.fields || (k.n && k.fields[0] != i))
             fail(db, "invalid index key");
@@ -208,6 +212,10 @@ static size_t encode(DB *db, Schema *s, Value *values, unsigned char *buf) {
             nulls |= 1u << i;
             continue;
         }
+        if (v.type == INTEGER && c->type == REAL) {
+            v = (Value){.type = REAL, .real = (double)v.number};
+            values[i] = v;
+        }
         if (v.type != c->type)
             fail(db, "type mismatch for %s", c->name);
         size_t n = sizeof v.number;
@@ -340,6 +348,11 @@ int compare(Value a, Value b) {
         return (a.type == NIL) - (b.type == NIL);
     if (a.type == TEXT)
         return strcmp(a.text, b.text);
+    if (a.type == REAL || b.type == REAL) {
+        long double x = a.type == REAL ? (long double)a.real : (long double)a.number;
+        long double y = b.type == REAL ? (long double)b.real : (long double)b.number;
+        return (x > y) - (x < y);
+    }
     return (a.number > b.number) - (a.number < b.number);
 }
 

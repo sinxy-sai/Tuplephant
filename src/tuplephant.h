@@ -14,10 +14,13 @@
 #define MAX_TABLES 96
 #define MAX_FIELDS 96
 
-typedef enum { NIL, INTEGER, TEXT, BOOLEAN } Type;
+typedef enum { NIL, INTEGER, TEXT, BOOLEAN, REAL } Type;
 typedef struct {
     Type type;
-    int64_t number;
+    union {
+        int64_t number;
+        double real;
+    };
     const char *text;
 } Value;
 
@@ -39,6 +42,10 @@ typedef struct {
     Column cols[MAX_COLS];
     uint32_t indexes[MAX_COLS];
     IndexKey keys[MAX_COLS];
+    struct {
+        uint8_t type;
+        char data[63];
+    } defaults[MAX_COLS];
 } Schema;
 
 typedef struct {
