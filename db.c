@@ -16,10 +16,12 @@ static void usage(FILE *out, const char *program) {
             "  %s --listen DATABASE PORT    Listen on authenticated loopback TCP\n"
             "  %s --serve DATABASE DIR      Listen on a private Unix socket\n"
             "  %s --checkpoint DATABASE     Compact the committed log in place\n"
+            "  %s --import-csv FILE TABLE   Import CSV with header from stdin\n"
+            "  %s --export-csv FILE TABLE   Export CSV with header to stdout\n"
             "  %s --backup SOURCE NEW_FILE  Copy a committed snapshot\n"
             "  %s --export-legacy DATABASE  Write legacy rows to stdout as SQL\n"
             "  %s DATABASE                  Detect SQL or legacy format\n",
-            program, program, program, program, program, program, program);
+            program, program, program, program, program, program, program, program, program);
 }
 
 static void headings(void *ctx, int n, const char **names, Type *types) {
@@ -151,6 +153,8 @@ int main(int argc, char **argv) {
     }
     if (argc == 3 && !strcmp(argv[1], "--checkpoint"))
         return checkpoint(argv[2]);
+    if (argc == 4 && (!strcmp(argv[1], "--import-csv") || !strcmp(argv[1], "--export-csv")))
+        return csv(argv[2], argv[3], !strcmp(argv[1], "--import-csv"));
     if (argc == 4 && !strcmp(argv[1], "--backup"))
         return backup(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--listen"))

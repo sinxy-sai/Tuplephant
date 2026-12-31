@@ -1,5 +1,10 @@
 # Tuplephant 版本记录
 
+## 0.9.0
+
+- 新增 `DESCRIBE 表名`、`SHOW INDEXES`、`SHOW STATS`，查看表结构、索引定义、本连接的缓存命中与未命中次数、日志大小和私有写入量。
+- `--export-csv 文件 表名` 和 `--import-csv 文件 表名` 使用标准输出与输入，首行是字段名。未加引号的空字段代表 NULL，空字符串写作 `""`。导入在单个事务中校验整个文件。
+
 ## 0.8.0
 
 - `--listen FILE PORT` 仅绑定 IPv4 回环。通过 `TUPLEPHANT_WRITER_PASSWORD` 和 `TUPLEPHANT_READER_PASSWORD` 分别启用 writer 和只读 reader，独立密码至少 16 字节。口令在本机连接中以明文传送，不支持 TLS，请勿转发端口。

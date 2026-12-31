@@ -356,27 +356,6 @@ static void modify(Parser *p, bool update) {
     snprintf(db->tag, sizeof db->tag, "%s %zu", update ? "UPDATE" : "DELETE", count);
 }
 
-static void show(Parser *p) {
-    DB *db = p->db;
-    need(p, "tables");
-    finish(p);
-    const char *names[] = {"table_name"};
-    Type types[] = {TEXT};
-    Output *o = &db->output;
-    o->columns(o->context, 1, names, types);
-    Catalog cat = {0};
-    if (db->store.count)
-        cat = read_page(db, 0)->catalog;
-    if (cat.count > MAX_TABLES)
-        fail(db, "invalid catalog");
-    for (unsigned i = 0; i < cat.count; i++) {
-        Table table = table_at(db, cat.tables[i]);
-        Value v = {.type = TEXT, .text = table.schema.name};
-        o->row(o->context, 1, &v);
-    }
-    strcpy(db->tag, "SHOW");
-}
-
 static void execute(Parser *p) {
     DB *db = p->db;
     advance(p);
@@ -447,7 +426,8 @@ static void execute(Parser *p) {
         strcpy(db->tag, mark ? "SAVEPOINT" : "RELEASE");
         return;
     }
-    if (strcmp(p->token, "select") && strcmp(p->token, "show") && strcmp(p->token, "explain")) {
+    if (strcmp(p->token, "describe") && strcmp(p->token, "select") && strcmp(p->token, "show") &&
+        strcmp(p->token, "explain")) {
         if (strcmp(p->token, "update"))
             db->row_merge = false;
         if (db->readonly)
@@ -479,7 +459,9 @@ static void execute(Parser *p) {
     else if (take(p, "delete"))
         modify(p, false);
     else if (take(p, "show"))
-        show(p);
+        show_catalog(p);
+    else if (take(p, "describe"))
+        describe_table(p);
     else if (take(p, "select"))
         query(p, false);
     else if (take(p, "explain")) {
