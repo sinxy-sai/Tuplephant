@@ -148,6 +148,8 @@ static uint32_t allocate(DB *db) {
 void discard(DB *db) {
     Store *s = &db->store;
     for (uint32_t i = 0; i < s->count; i++) {
+        if (s->map[i].dirty)
+            memset(s->map[i].writes, 0, sizeof s->map[i].writes);
         free(s->map[i].dirty);
         s->map[i].dirty = NULL;
     }
@@ -157,6 +159,7 @@ void discard(DB *db) {
     db->locked = false;
 }
 void close_store(DB *db) {
+    clear_marks(db);
     discard(db);
     release_all(db);
     free(db->store.map);
@@ -238,7 +241,7 @@ static off_t file_size(DB *db) {
 
 // Rebuild the logical-to-physical page map from the committed prefix only.
 // Reject damaged complete frames. A torn final append is safe to ignore.
-static void replay(DB *db) {
+static void replay(DB *db, bool rebase) {
     Store *s = &db->store;
     off_t end = file_size(db);
     // Never treat a small unrelated file as a torn first commit.
@@ -270,6 +273,20 @@ static void replay(DB *db) {
         io(db, db->store.fd, false, pos + length - sizeof expected, &expected, sizeof expected);
         if (expected != ~sum)
             fail(db, "transaction checksum mismatch");
+        if (rebase) {
+            for (uint32_t i = 0; i < header.count; i++) {
+                Record r;
+                io(db, s->fd, false, pos + i * sizeof r, &r, sizeof r);
+                if (!r.id || r.id == db->write_table)
+                    fail(db, "serialization conflict, schema changed");
+                if (r.id < s->count && s->map[r.id].dirty) {
+                    Mapping *m = &s->map[r.id];
+                    Page old;
+                    io(db, s->fd, false, m->offset, &old, sizeof old);
+                    merge_rows(db, m, &old, &r.page);
+                }
+            }
+        }
         for (uint32_t i = 0; i < header.count; i++) {
             uint32_t id;
             io(db, db->store.fd, false, pos, &id, sizeof id);
@@ -286,7 +303,7 @@ static void replay(DB *db) {
 }
 void refresh(DB *db) {
     lock(db, LOCK_SH);
-    replay(db);
+    replay(db, false);
     lock(db, LOCK_UN);
 }
 
@@ -321,6 +338,17 @@ void commit(DB *db) {
     lock(db, LOCK_EX);
     // An intervening complete transaction wins. Never replace its bytes.
     off_t end = file_size(db);
+    if (end != s->revision && db->row_merge && s->count == s->committed) {
+        for (unsigned i = 0; i < s->count; i++)
+            if (s->map[i].dirty) {
+                bool any = false;
+                for (unsigned j = 0; j < 16; j++)
+                    any |= s->map[i].writes[j] != 0;
+                if (!any)
+                    fail(db, "serialization conflict, retry transaction");
+            }
+        replay(db, true);
+    }
     if (end != s->revision) {
         Header next;
         if (end - s->revision >= (off_t)sizeof next) {
@@ -389,7 +417,7 @@ static int copy_snapshot(DB *db, const char *source, const char *target, char *t
     if (compact) {
         // Serialize the final replay and atomic replacement with appends.
         lock(db, LOCK_EX);
-        replay(db);
+        replay(db, false);
         struct stat named;
         if (fstat(db->store.fd, &original) || lstat(source, &named) || !S_ISREG(named.st_mode) ||
             named.st_ino != original.st_ino || named.st_dev != original.st_dev ||

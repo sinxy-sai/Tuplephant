@@ -1,5 +1,10 @@
 # Tuplephant 版本记录
 
+## 0.5.0
+
+- 增加嵌套 `SAVEPOINT`、`ROLLBACK TO`、`RELEASE`。保存点复制私有脏页，单连接总上限为 64 MiB，语句失败后仍可恢复。
+- 默认 `SERIALIZABLE` 沿用保守的提交冲突检测。`BEGIN ISOLATION LEVEL REPEATABLE READ` 允许单表等长非键更新在未改动行布局时按行合并，逐个检查中间版本。涉及索引、外键、变长、保存点或结构变化的写入保守处理。
+
 ## 0.4.0
 
 - 新增 `./tuplephant --checkpoint FILE`，独占锁下重放日志并生成单帧检查点，回收历史版本和末尾的空闲页。保留原文件权限并同步目录。旧连接尝试在已替换的文件上提交时会报错，请重连。

@@ -188,6 +188,12 @@ static void modify(Parser *p, bool update) {
     // Collect targets before changing slots. Each expression sees the old row.
     prepare_indexes(db, t);
     bool inplace = update;
+    if (db->write_table && db->write_table != t->id)
+        db->row_merge = false;
+    db->write_table = t->id;
+    for (unsigned i = 0; i < s->count; i++)
+        if (set[i] && (s->cols[i].ref_table || (s->primary & (1u << i))))
+            db->row_merge = false;
     for (unsigned i = 0; i < s->count; i++) {
         IndexKey key = s->keys[i];
         for (unsigned k = 0; k < key.n; k++)
@@ -217,6 +223,7 @@ static void modify(Parser *p, bool update) {
             c->tid.page = 0;
             continue;
         }
+        db->row_merge = false;
         fetch_row(db, t, c->tid, row);
         index_change(db, t, row, c->tid, false);
         remove_row(db, c->tid);
@@ -259,10 +266,19 @@ static void execute(Parser *p) {
         return;
     }
     bool rollback = take(p, "rollback");
+    if (rollback && take(p, "to")) {
+        take(p, "savepoint");
+        const char *name = identifier(p);
+        finish(p);
+        unwind(db, name, true);
+        strcpy(db->tag, "ROLLBACK");
+        return;
+    }
     if (rollback || take(p, "commit")) {
         finish(p);
         if (!db->transaction)
             fail(db, "no active transaction");
+        clear_marks(db);
         if (rollback || db->failed) {
             discard(db);
             strcpy(db->tag, "ROLLBACK");
@@ -270,7 +286,7 @@ static void execute(Parser *p) {
             commit(db);
             strcpy(db->tag, "COMMIT");
         }
-        db->failed = db->transaction = false;
+        db->row_merge = db->failed = db->transaction = false;
         return;
     }
     if (db->failed)
@@ -279,13 +295,42 @@ static void execute(Parser *p) {
         refresh(db);
     if (take(p, "begin")) {
         take(p, "transaction");
+        bool repeatable = false;
+        if (take(p, "isolation")) {
+            need(p, "level");
+            if (take(p, "repeatable")) {
+                need(p, "read");
+                repeatable = true;
+            } else
+                need(p, "serializable");
+        }
         finish(p);
         if (db->transaction)
             fail(db, "transaction already open");
         db->transaction = true;
+        db->row_merge = repeatable;
+        db->write_table = 0;
         strcpy(db->tag, "BEGIN");
         return;
     }
+    bool mark = take(p, "savepoint");
+    if (mark || take(p, "release")) {
+        if (!db->transaction)
+            fail(db, "no active transaction");
+        if (!mark)
+            take(p, "savepoint");
+        const char *name = identifier(p);
+        finish(p);
+        if (mark)
+            savepoint(db, name);
+        else
+            unwind(db, name, false);
+        strcpy(db->tag, mark ? "SAVEPOINT" : "RELEASE");
+        return;
+    }
+    if (strcmp(p->token, "update") && strcmp(p->token, "select") && strcmp(p->token, "show") &&
+        strcmp(p->token, "explain"))
+        db->row_merge = false;
     if (take(p, "create"))
         create(p);
     else if (take(p, "drop")) {
