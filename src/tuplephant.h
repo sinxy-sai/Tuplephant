@@ -46,6 +46,7 @@ typedef struct {
         uint8_t type;
         char data[63];
     } defaults[MAX_COLS];
+    uint32_t analyzed, cardinality[MAX_COLS];
 } Schema;
 
 typedef struct {
@@ -130,6 +131,7 @@ struct DB {
     uint32_t write_table;
     Store store;
     bool transaction, failed, locked;
+    FILE *spool;
     Arena *arena;
     size_t temporary;
     jmp_buf recover;
@@ -139,6 +141,12 @@ struct DB {
 
 _Noreturn void fail(DB *db, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void *reserve(DB *db, size_t bytes);
+typedef struct {
+    Arena *block;
+    size_t left, bytes;
+} Mark;
+Mark mark_memory(DB *db);
+void rewind_memory(DB *db, Mark mark);
 void release_all(DB *db);
 void open_store(DB *db, const char *path);
 void refresh(DB *db);
