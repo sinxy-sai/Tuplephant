@@ -1,3 +1,4 @@
+#include "pgwire.h"
 #include "transport.h"
 #include "tuplephant.h"
 #include <arpa/inet.h>
@@ -34,22 +35,22 @@ static char *packet(Wire *wire, size_t *size) {
     return data;
 }
 
-static void short_int(FILE *out, uint16_t n) {
+void short_int(FILE *out, uint16_t n) {
     n = htons(n);
     fwrite(&n, 2, 1, out);
 }
-static void number(FILE *out, uint32_t n) {
+void number(FILE *out, uint32_t n) {
     n = htonl(n);
     fwrite(&n, 4, 1, out);
 }
-static void string(FILE *out, const char *s) {
+void string(FILE *out, const char *s) {
     fwrite(s, 1, strlen(s) + 1, out);
 }
-static void message(FILE *out, char type, uint32_t size) {
+void message(FILE *out, char type, uint32_t size) {
     fputc(type, out);
     number(out, size + 4);
 }
-static void error_response(FILE *out, const char *code, const char *text) {
+void error_response(FILE *out, const char *code, const char *text) {
     message(out, 'E', strlen(text) + 17);
     fputc('S', out);
     string(out, "ERROR");
@@ -158,8 +159,7 @@ static bool startup(DB *db, Wire *wire, FILE *out, bool tcp) {
     return true;
 }
 
-static void columns(void *ctx, int n, const char **names, Type *types) {
-    FILE *out = ctx;
+void pg_fields(FILE *out, int n, const char **names, Type *types, const bool *formats) {
     uint32_t size = 2;
     for (int i = 0; i < n; i++)
         size += strlen(names[i]) + 19;
@@ -178,11 +178,14 @@ static void columns(void *ctx, int n, const char **names, Type *types) {
                        : types[i] == BOOLEAN ? 1
                                              : UINT16_MAX);
         number(out, UINT32_MAX);
-        short_int(out, 0);
+        short_int(out, formats && formats[i]);
     }
 }
-static void row(void *ctx, int n, const Value *values) {
-    FILE *out = ctx;
+static void columns(void *ctx, int n, const char **names, Type *types) {
+    pg_fields(ctx, n, names, types, NULL);
+}
+void pg_row(FILE *out, int n, const Value *values, const bool *formats) {
+    uint32_t lengths[MAX_FIELDS] = {0};
     char numbers[MAX_FIELDS][32];
     const char *fields[MAX_FIELDS] = {0};
     uint32_t size = 2 + 4 * n;
@@ -190,6 +193,17 @@ static void row(void *ctx, int n, const Value *values) {
         Value v = values[i];
         if (v.type == NIL)
             continue;
+        if (formats && formats[i] && v.type != TEXT) {
+            uint64_t bits;
+            memcpy(&bits, &v.number, 8);
+            unsigned len = v.type == BOOLEAN ? 1 : 8;
+            for (unsigned j = 0; j < len; j++)
+                numbers[i][len - j - 1] = (char)(bits >> (8 * j));
+            fields[i] = numbers[i];
+            lengths[i] = len;
+            size += len;
+            continue;
+        }
         if (v.type == REAL) {
             snprintf(numbers[i], sizeof numbers[i], "%.17g", v.real);
             fields[i] = numbers[i];
@@ -200,7 +214,8 @@ static void row(void *ctx, int n, const Value *values) {
             fields[i] = v.number ? "t" : "f";
         else
             fields[i] = v.text;
-        size += strlen(fields[i]);
+        lengths[i] = strlen(fields[i]);
+        size += lengths[i];
     }
     message(out, 'D', size);
     short_int(out, n);
@@ -208,13 +223,16 @@ static void row(void *ctx, int n, const Value *values) {
         if (!fields[i])
             number(out, UINT32_MAX);
         else {
-            size_t len = strlen(fields[i]);
+            size_t len = lengths[i];
             number(out, len);
             fwrite(fields[i], 1, len, out);
         }
     }
 }
 
+static void row(void *ctx, int n, const Value *values) {
+    pg_row(ctx, n, values, NULL);
+}
 static char *skip_trivia(char *s) {
     for (;;) {
         while (*s == ';' || isspace((unsigned char)*s))
@@ -269,222 +287,6 @@ failed:
         sql(db, "ROLLBACK");
 }
 
-// Extended query subset. Keep SQL separate from values throughout binding.
-// One portal at a time, 16 statement slots, text parameters and output.
-typedef struct {
-    char name[64];
-    char *sql;
-    uint32_t oid[MAX_PARAMS];
-    unsigned count;
-} Prepared;
-typedef struct {
-    Prepared stmts[16], *bound;
-    char portal[64];
-    char *values;
-    bool describe, done;
-} Protocol;
-typedef struct {
-    char *p, *end;
-    bool bad;
-} Cursor;
-static unsigned read_int(Cursor *c, unsigned bytes) {
-    if ((size_t)(c->end - c->p) < bytes) {
-        c->bad = true;
-        return 0;
-    }
-    unsigned v = 0;
-    while (bytes--)
-        v = v * 256 + (unsigned char)*c->p++;
-    return v;
-}
-static char *read_string(Cursor *c) {
-    char *s = c->p;
-    size_t n = strlen(s); // packet supplies a sentinel byte
-    if (s + n == c->end) {
-        c->bad = true;
-        return "";
-    }
-    c->p += n + 1;
-    return s;
-}
-static bool complete(Cursor *c) {
-    return !c->bad && c->p == c->end;
-}
-
-static Prepared *find_statement(Protocol *state, const char *name, bool create) {
-    Prepared *empty = NULL;
-    for (unsigned i = 0; i < 16; i++) {
-        Prepared *p = &state->stmts[i];
-        if (!p->sql)
-            empty = p;
-        else if (!strcmp(p->name, name))
-            return p;
-    }
-    return create ? empty : NULL;
-}
-static bool parse_statement(Protocol *state, Cursor *c) {
-    char *name = read_string(c), *source = read_string(c);
-    unsigned n = read_int(c, 2);
-    Prepared *p = find_statement(state, name, true);
-    if (!p || strlen(name) >= sizeof p->name || n > MAX_PARAMS || (p->sql && *name))
-        return false;
-    Prepared next = {.count = n};
-    for (unsigned i = 0; i < n; i++)
-        next.oid[i] = read_int(c, 4);
-    if (!complete(c) || !(next.sql = strdup(source)))
-        return false;
-    strcpy(next.name, name);
-    if (state->bound == p)
-        state->bound = NULL;
-    free(p->sql);
-    *p = next;
-    return true;
-}
-static bool text_formats(Cursor *c, unsigned *count) {
-    *count = read_int(c, 2);
-    if (*count > MAX_FIELDS)
-        return false;
-    for (unsigned i = 0; i < *count; i++)
-        if (read_int(c, 2))
-            return false;
-    return !c->bad;
-}
-static bool bind_portal(DB *db, Protocol *state, Cursor *c) {
-    char *portal = read_string(c);
-    Prepared *p = find_statement(state, read_string(c), false);
-    unsigned formats;
-    if (!p || strlen(portal) >= sizeof state->portal || !text_formats(c, &formats))
-        return false;
-    unsigned n = read_int(c, 2);
-    if (n > MAX_PARAMS || (p->count && p->count != n) || (formats > 1 && formats != n))
-        return false;
-    free(state->values);
-    state->bound = NULL;
-    char *dest = state->values = malloc((size_t)(c->end - c->p) + 1);
-    if (!dest)
-        return false;
-    for (unsigned i = 0; i < n; i++) {
-        uint32_t len = read_int(c, 4);
-        db->params[i] = (Value){0};
-        if (len == UINT32_MAX)
-            continue;
-        if (len > (size_t)(c->end - c->p) || memchr(c->p, 0, len))
-            return false;
-        memcpy(dest, c->p, len);
-        c->p += len;
-        dest[len] = 0;
-        db->params[i] = (Value){.type = TEXT, .text = dest};
-        dest += len + 1;
-    }
-    if (!text_formats(c, &formats) || !complete(c))
-        return false;
-    strcpy(state->portal, portal);
-    state->bound = p;
-    state->describe = state->done = false;
-    if (!p->count)
-        p->count = n;
-    return true;
-}
-typedef struct {
-    FILE *out;
-    bool describe, rows;
-} Response;
-static void result_columns(void *ctx, int n, const char **names, Type *types) {
-    Response *r = ctx;
-    r->rows = true;
-    if (r->describe)
-        columns(r->out, n, names, types);
-}
-static void result_row(void *ctx, int n, const Value *values) {
-    row(((Response *)ctx)->out, n, values);
-}
-static bool extended(DB *db, FILE *out, Protocol *state, char tag, Cursor c) {
-    if (tag == 'H' && complete(&c))
-        return true;
-    if (tag == 'P' && parse_statement(state, &c)) {
-        message(out, '1', 0);
-        return true;
-    }
-    if (tag == 'B' && bind_portal(db, state, &c)) {
-        message(out, '2', 0);
-        return true;
-    }
-    if (tag == 'D' || tag == 'C') {
-        unsigned kind = read_int(&c, 1);
-        const char *name = read_string(&c);
-        if (!complete(&c))
-            goto invalid;
-        if (kind == 'S') {
-            Prepared *p = find_statement(state, name, false);
-            if (!p)
-                goto invalid;
-            if (tag == 'D') {
-                message(out, 't', 2 + 4 * p->count);
-                short_int(out, p->count);
-                for (unsigned i = 0; i < p->count; i++)
-                    number(out, p->oid[i]);
-                message(out, 'n', 0);
-                return true;
-            }
-            if (state->bound == p)
-                state->bound = NULL;
-            free(p->sql);
-            p->sql = NULL;
-        } else if (kind == 'P' && state->bound && !strcmp(name, state->portal)) {
-            if (tag == 'D') {
-                state->describe = true;
-                return true;
-            }
-            state->bound = NULL;
-        } else
-            goto invalid;
-        message(out, '3', 0);
-        return true;
-    }
-    if (tag == 'E') {
-        const char *name = read_string(&c);
-        if (read_int(&c, 4) || !complete(&c) || !state->bound || state->done ||
-            strcmp(name, state->portal))
-            goto invalid;
-        state->done = true;
-        Response reply = {.out = out, .describe = state->describe};
-        db->output = (Output){&reply, result_columns, result_row};
-        Prepared *p = state->bound;
-        db->nparams = p->count;
-        for (unsigned i = 0; i < p->count; i++) {
-            uint32_t oid = p->oid[i];
-            db->param_types[i] = oid == 16                             ? BOOLEAN
-                                 : oid == 20 || oid == 21 || oid == 23 ? INTEGER
-                                 : oid == 700 || oid == 701            ? REAL
-                                                                       : TEXT;
-        }
-        bool ok = sql(db, p->sql);
-        db->nparams = 0;
-        db->output = (Output){out, columns, row};
-        if (!ok) {
-            error_response(out, sqlstate(db), db->error);
-            return false;
-        }
-        if (reply.describe && !reply.rows)
-            message(out, 'n', 0);
-        if (!db->tag[0])
-            message(out, 'I', 0);
-        else {
-            message(out, 'C', strlen(db->tag) + 1);
-            string(out, db->tag);
-        }
-        return true;
-    }
-invalid:
-    error_response(out, "0A000", "invalid or unsupported extended query message");
-    if (db->transaction) {
-        discard(db);
-        unlock_to(db, saved_locks(db));
-        db->failed = true;
-    }
-    return false;
-}
-
 static void protocol(DB *db, Wire *wire, FILE *out, Protocol *state) {
     bool ready = true, ignore = false;
     for (;;) {
@@ -502,14 +304,17 @@ static void protocol(DB *db, Wire *wire, FILE *out, Protocol *state) {
         char *data = packet(wire, &len);
         if (!data)
             return;
-        if (tag == 'S') {
+        if (tag == 'S' && !len) {
+            sync_protocol(db, out, state, ignore);
             ready = true;
             ignore = false;
         } else if (!ignore) {
             if (tag == 'Q' && len && strlen(data) == len - 1) {
+                forget_unnamed(state);
                 simple_query(db, out, data);
+                sync_protocol(db, out, state, false);
                 ready = true;
-            } else if (!extended(db, out, state, tag, (Cursor){data, data + len, false}))
+            } else if (!extended(db, out, state, tag, data, len))
                 ignore = true;
         }
         free(data);
@@ -528,11 +333,11 @@ static void session(DB *db, const char *path, Wire *wire, FILE *out, bool tcp) {
     }
     open_store(db, path);
     db->output = (Output){out, columns, row};
-    Protocol state = {0};
-    protocol(db, wire, out, &state);
-    for (unsigned i = 0; i < 16; i++)
-        free(state.stmts[i].sql);
-    free(state.values);
+    Protocol *state = new_protocol();
+    if (!state)
+        return;
+    protocol(db, wire, out, state);
+    end_protocol(state);
 }
 
 static bool verify_store(const char *path) {

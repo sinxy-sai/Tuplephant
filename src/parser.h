@@ -51,6 +51,7 @@ typedef struct Expr {
     struct Expr *left, *right, *extra, *next;
     Type element;
     bool parameter;
+    unsigned param_id;
 } Expr;
 void advance(Parser *p);
 bool take(Parser *p, const char *s);

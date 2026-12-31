@@ -242,7 +242,8 @@ static void insert(Parser *p) {
         for (; n < s->count; n++)
             columns[n] = n;
     need(p, "values");
-    prepare_indexes(db, &table);
+    if (!db->describing)
+        prepare_indexes(db, &table);
     size_t count = 0;
     Scope empty = {0};
     Change *head = NULL, **tail = &head;
@@ -259,9 +260,12 @@ static void insert(Parser *p) {
             Expr *e = expression(p, 1);
             parameter_type(db, e, s->cols[columns[i]].type);
             bind_expr(db, &empty, e);
-            row[columns[i]] = evaluate(db, e, NULL);
+            if (!db->describing)
+                row[columns[i]] = evaluate(db, e, NULL);
         }
         need(p, ")");
+        if (db->describing)
+            continue;
         insert_row(db, &table, row);
         Change *c = reserve(db, sizeof *c + s->count * sizeof(Value));
         memcpy(c->values, row, s->count * sizeof(Value));
@@ -269,7 +273,8 @@ static void insert(Parser *p) {
         tail = &c->next;
         count++;
     } while (take(p, ","));
-    check_constraints(db, table);
+    if (!db->describing)
+        check_constraints(db, table);
     returning(p, s, head);
     snprintf(db->tag, sizeof db->tag, "INSERT 0 %zu", count);
 }
@@ -302,6 +307,10 @@ static void modify(Parser *p, bool update) {
     }
     Expr *where = take(p, "where") ? expression(p, 1) : NULL;
     predicate(db, &scope, where);
+    if (db->describing) {
+        returning(p, s, NULL);
+        return;
+    }
     // Collect targets before changing slots. Each expression sees the old row.
     prepare_indexes(db, t);
     bool inplace = update;
@@ -353,6 +362,60 @@ static void modify(Parser *p, bool update) {
         check_constraints(db, *t);
     returning(p, s, head);
     snprintf(db->tag, sizeof db->tag, "%s %zu", update ? "UPDATE" : "DELETE", count);
+}
+
+// Describe must neither evaluate expressions nor acquire locks or mutate
+// data. Use the SQL binder to resolve parameter types and result schemas.
+static void describe_command(Parser *p) {
+    advance(p);
+    p->db->tx_control = !strcmp(p->token, "begin") || !strcmp(p->token, "commit") ||
+                        !strcmp(p->token, "rollback") || !strcmp(p->token, "savepoint") ||
+                        !strcmp(p->token, "release");
+    if (take(p, "select"))
+        query(p, false);
+    else if (take(p, "explain")) {
+        take(p, "analyze");
+        need(p, "select");
+        query(p, true);
+    } else if (take(p, "insert"))
+        insert(p);
+    else if (take(p, "update"))
+        modify(p, true);
+    else if (take(p, "delete"))
+        modify(p, false);
+    else if (take(p, "describe"))
+        describe_table(p);
+    else if (take(p, "show"))
+        show_catalog(p);
+    else {
+        const char *commands[] = {"create", "alter",    "drop",      "analyze", "set", "begin",
+                                  "commit", "rollback", "savepoint", "release", NULL};
+        bool valid = p->kind == END || !strcmp(p->token, ";");
+        for (int i = 0; commands[i]; i++)
+            if (!strcmp(p->token, commands[i]))
+                valid = true;
+        if (!valid)
+            fail(p->db, "unsupported statement near '%s'", p->token);
+        while (p->kind != END && (p->kind != SYMBOL || strcmp(p->token, ";")))
+            advance(p);
+        finish(p);
+    }
+}
+bool describe_sql(DB *db, const char *source) {
+    db->describing = true;
+    db->error[0] = 0;
+    if (setjmp(db->recover)) {
+        db->describing = false;
+        release_all(db);
+        return false;
+    }
+    if (!db->transaction)
+        refresh(db);
+    Parser p = {.db = db, .input = source};
+    describe_command(&p);
+    release_all(db);
+    db->describing = false;
+    return true;
 }
 
 static void execute(Parser *p) {

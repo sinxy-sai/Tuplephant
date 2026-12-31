@@ -113,4 +113,87 @@ describe 'PostgreSQL simple query protocol' do
       c.close
     end
   end
+
+  def frame(tag, data = '')
+    tag + [data.bytesize + 4].pack('N') + data
+  end
+
+  def parse(name, sql)
+    frame('P', name + "\0" + sql + "\0" + [0].pack('n'))
+  end
+
+  def bind(name, statement)
+    frame('B', name + "\0" + statement + "\0" + [0,0,0].pack('nnn'))
+  end
+
+  def fetch(name, count)
+    frame('E', name + "\0" + [count].pack('N'))
+  end
+
+  it 'describes before execution, multiplexes portals, and resumes the same RETURNING result' do
+    execute('CREATE TABLE t(id INT PRIMARY KEY, v INT); INSERT INTO t VALUES(1,1),(2,2),(3,3);')
+    server do
+      c = connect
+      c.write(parse('upd','UPDATE t SET v=v+1 RETURNING id,v') + frame('D',"Supd\0") + frame('S'))
+      expect(response(c).map(&:first)).to eq(%w[1 t T Z])
+      expect(execute('SELECT SUM(v) FROM t;')).to include('6')
+      c.write(parse('sel','SELECT 8') + bind('a','upd') + bind('b','sel') + frame('C',"Supd\0") +
+        frame('D',"Pa\0") + fetch('a',1) + frame('D',"Pb\0") + fetch('b',0) +
+        fetch('a',1) + fetch('a',2) + frame('C',"Pa\0") + frame('S'))
+      frames = response(c)
+      expect(frames.map(&:first)).to eq(%w[1 2 2 3 T D s T D C D s D C 3 Z])
+      expect(frames.select { |tag,_| tag=='D' }.map { |_,data| data[-1] }).to eq(%w[2 8 3 4])
+      expect(execute('SELECT SUM(v) FROM t;')).to include('9')
+      c.close
+    end
+  end
+
+  it 'keeps a portal across Sync in a transaction and discards it on commit' do
+    execute('CREATE TABLE t(id INT); INSERT INTO t VALUES(1),(2),(3);')
+    server do
+      c = connect
+      query(c,'BEGIN;')
+      c.write(parse('s','SELECT id FROM t ORDER BY id') + bind('p','s') +
+              frame('D',"Pp\0") + fetch('p',1) + frame('S'))
+      expect(response(c).map(&:first)).to eq(%w[1 2 T D s Z])
+      c.write(fetch('p',1) + frame('S'))
+      expect(response(c).assoc('D').last).to end_with('2')
+      query(c,'COMMIT;')
+      c.write(fetch('p',0) + frame('S'))
+      expect(response(c).assoc('E').last).to include('34000')
+      c.close
+    end
+  end
+
+  it 'rolls back the entire extended request group on failure and recovers at Sync' do
+    execute('CREATE TABLE t(id INT PRIMARY KEY);')
+    server do
+      c = connect
+      c.write(parse('s','INSERT INTO t VALUES(7)') + bind('a','s') + fetch('a',0) +
+              bind('b','s') + fetch('b',0) + bind('ignored','s') + frame('S'))
+      frames = response(c)
+      expect(frames.map(&:first)).to eq(%w[1 2 C 2 E Z])
+      expect(frames.assoc('E').last).to include('23505')
+      expect(frames.last).to eq(['Z','I'])
+      expect(query(c,'SELECT COUNT(*) FROM t;').assoc('D').last).to end_with('0')
+      c.write(parse('e','SELECT 1/0') + frame('D',"Se\0") + frame('S'))
+      expect(response(c).map(&:first)).to eq(%w[1 t T Z])
+      c.close
+    end
+  end
+
+  it 'describes a bound portal before Execute even when only a Flush follows' do
+    server do
+      c = connect
+      c.write(parse('p','SELECT 1') + bind('x','p') + frame('D',"Px\0") + frame('H'))
+      expect(3.times.map do
+        tag = c.read(1)
+        c.read(c.read(4).unpack1('N')-4)
+        tag
+      end).to eq(%w[1 2 T])
+      c.write(fetch('x',0) + frame('S'))
+      expect(response(c).map(&:first)).to eq(%w[D C Z])
+      c.close
+    end
+  end
 end

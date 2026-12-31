@@ -193,6 +193,17 @@ static void parse_order(Parser *p, Query *q) {
     } while (take(p, ","));
 }
 
+static int64_t row_count(Parser *p) {
+    if (strcmp(p->token, "$"))
+        return positive(p);
+    Expr *e = expression(p, 6);
+    parameter_type(p->db, e, INTEGER);
+    if (p->db->describing)
+        return 0;
+    if (e->literal.type != INTEGER || e->literal.number < 0)
+        fail(p->db, "invalid row count");
+    return e->literal.number;
+}
 static void parse_query(Parser *p, Query *q) {
     DB *db = p->db;
     q->distinct = take(p, "distinct");
@@ -272,9 +283,9 @@ static void parse_query(Parser *p, Query *q) {
     }
     if (take(p, "order"))
         parse_order(p, q);
-    q->limit = take(p, "limit") ? positive(p) : INT64_MAX;
+    q->limit = take(p, "limit") ? row_count(p) : INT64_MAX;
     if (take(p, "offset"))
-        q->offset = positive(p);
+        q->offset = row_count(p);
     if (take(p, "for")) {
         if (q->scope.n != 1 || q->aggregate || q->distinct || p->depth)
             fail(db, "locking reads require a plain single-table query");
@@ -744,6 +755,19 @@ static void select_rows(Parser *p, int explain, Expr *list) {
     DB *db = p->db;
     Query *q = reserve(db, sizeof *q);
     parse_query(p, q);
+    if (db->describing) {
+        if (list) {
+            if (q->n != 1)
+                fail(db, "IN subquery must return one column");
+            list->element = q->types[0];
+        } else if (explain) {
+            const char *name = "QUERY PLAN";
+            Type type = TEXT;
+            db->output.columns(db->output.context, 1, &name, &type);
+        } else
+            db->output.columns(db->output.context, q->n, q->names, q->types);
+        return;
+    }
     for (int i = 0; i < q->scope.n; i++) {
         plan(q, i, i ? q->path[i].on : q->where);
         choose_join(q, i);
